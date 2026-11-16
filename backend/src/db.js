@@ -25,6 +25,39 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_fingerprints_hash ON fingerprints(hash);
   CREATE INDEX IF NOT EXISTS idx_fingerprints_repo ON fingerprints(repo_url);
+
+  CREATE TABLE IF NOT EXISTS rubrics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    weights_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    rubric_name TEXT,
+    weights_json TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
+    total INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS batch_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER NOT NULL,
+    student TEXT,
+    identifier TEXT,
+    repo_url TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    analysis_id INTEGER,
+    score INTEGER,
+    grade TEXT,
+    summary_json TEXT,
+    error TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_batch_items_batch ON batch_items(batch_id);
 `);
 
 const CHUNK = 800;
@@ -105,4 +138,106 @@ function saveFingerprint(repoUrl, hashes) {
   })();
 }
 
-module.exports = { db, saveAnalysis, getAnalysisById, listAnalyses, findSimilar, saveFingerprint };
+// ---------------------------------------------------------------------------
+// Rubrics
+// ---------------------------------------------------------------------------
+function listRubrics() {
+  return db.prepare("SELECT id, name, weights_json, created_at FROM rubrics ORDER BY id DESC").all().map((r) => ({
+    id: String(r.id),
+    name: r.name,
+    weights: JSON.parse(r.weights_json),
+    createdAt: r.created_at,
+    builtIn: false,
+  }));
+}
+
+function saveRubric(name, weights) {
+  const info = db.prepare("INSERT INTO rubrics (name, weights_json) VALUES (?, ?)").run(name, JSON.stringify(weights));
+  return String(info.lastInsertRowid);
+}
+
+function deleteRubric(id) {
+  return db.prepare("DELETE FROM rubrics WHERE id = ?").run(id).changes > 0;
+}
+
+function getRubric(id) {
+  const row = db.prepare("SELECT id, name, weights_json FROM rubrics WHERE id = ?").get(id);
+  return row ? { id: String(row.id), name: row.name, weights: JSON.parse(row.weights_json) } : null;
+}
+
+// ---------------------------------------------------------------------------
+// Batch classroom runs
+// ---------------------------------------------------------------------------
+function createBatch({ name, rubricName, weights, rows }) {
+  const insertBatch = db.prepare("INSERT INTO batches (name, rubric_name, weights_json, total) VALUES (?, ?, ?, ?)");
+  const insertItem = db.prepare("INSERT INTO batch_items (batch_id, student, identifier, repo_url) VALUES (?, ?, ?, ?)");
+  let batchId;
+  db.transaction(() => {
+    batchId = insertBatch.run(name || null, rubricName || null, weights ? JSON.stringify(weights) : null, rows.length).lastInsertRowid;
+    for (const r of rows) insertItem.run(batchId, r.student || null, r.identifier || null, r.repoUrl);
+  })();
+  return batchId;
+}
+
+function nextPendingItem(batchId) {
+  return db.prepare("SELECT * FROM batch_items WHERE batch_id = ? AND status = 'pending' ORDER BY id LIMIT 1").get(batchId);
+}
+
+function updateBatchItem(id, fields) {
+  const sets = [];
+  const values = [];
+  for (const [k, v] of Object.entries(fields)) {
+    sets.push(`${k} = ?`);
+    values.push(v);
+  }
+  values.push(id);
+  db.prepare(`UPDATE batch_items SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+}
+
+function setBatchStatus(batchId, status) {
+  db.prepare("UPDATE batches SET status = ? WHERE id = ?").run(status, batchId);
+}
+
+function getBatch(batchId) {
+  const batch = db.prepare("SELECT * FROM batches WHERE id = ?").get(batchId);
+  if (!batch) return null;
+  const items = db.prepare("SELECT * FROM batch_items WHERE batch_id = ? ORDER BY id").all(batchId);
+  return {
+    id: batch.id,
+    name: batch.name,
+    rubricName: batch.rubric_name,
+    weights: batch.weights_json ? JSON.parse(batch.weights_json) : null,
+    status: batch.status,
+    total: batch.total,
+    createdAt: batch.created_at,
+    done: items.filter((i) => i.status === "done" || i.status === "failed").length,
+    items: items.map((i) => ({
+      id: i.id,
+      student: i.student,
+      identifier: i.identifier,
+      repoUrl: i.repo_url,
+      status: i.status,
+      analysisId: i.analysis_id,
+      score: i.score,
+      grade: i.grade,
+      summary: i.summary_json ? JSON.parse(i.summary_json) : null,
+      error: i.error,
+    })),
+  };
+}
+
+function listBatches(limit = 20) {
+  return db
+    .prepare(`
+      SELECT b.id, b.name, b.rubric_name, b.status, b.total, b.created_at,
+             (SELECT COUNT(*) FROM batch_items i WHERE i.batch_id = b.id AND i.status IN ('done','failed')) AS done
+      FROM batches b ORDER BY b.id DESC LIMIT ?
+    `)
+    .all(limit);
+}
+
+module.exports = {
+  db, saveAnalysis, getAnalysisById, listAnalyses, findSimilar, saveFingerprint,
+  listRubrics, saveRubric, deleteRubric, getRubric,
+  createBatch, nextPendingItem, updateBatchItem, setBatchStatus, getBatch, listBatches,
+};

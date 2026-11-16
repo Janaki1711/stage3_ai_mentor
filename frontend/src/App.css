@@ -654,7 +654,202 @@ tr:last-child td {
   margin: 10px 0 0;
 }
 
+/* ---------- Tabs ---------- */
+.tabs {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+}
+
+.tab {
+  padding: 7px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.tab:hover {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.tab.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+
+/* ---------- Rubric editor ---------- */
+.rubric-presets {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.rubric-presets label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.rubric-presets select {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+  font-family: inherit;
+  min-width: 260px;
+}
+
+.rubric-group {
+  margin-bottom: 14px;
+}
+
+.rubric-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 28px;
+  margin-top: 6px;
+}
+
+.rubric-row {
+  display: grid;
+  grid-template-columns: 1fr 110px 60px 38px;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.rubric-name {
+  color: var(--text);
+}
+
+.rubric-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--primary);
+}
+
+.rubric-number {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-family: inherit;
+  text-align: right;
+}
+
+.rubric-percent {
+  color: var(--subtle);
+  font-size: 12px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.rubric-save {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.rubric-save input {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+  font-family: inherit;
+  min-width: 240px;
+}
+
+.rubric-save .footnote {
+  margin: 0;
+}
+
+/* ---------- Batch ---------- */
+.batch-form {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.batch-form input[type="text"] {
+  flex: 1;
+  min-width: 220px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+  font-family: inherit;
+}
+
+.batch-textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12.5px;
+  resize: vertical;
+}
+
+.flag-row {
+  display: inline-flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+/* ---------- Viva sheet ---------- */
+.viva-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.viva-list li {
+  padding-left: 4px;
+}
+
+.viva-question {
+  font-weight: 550;
+  color: var(--text);
+}
+
+.viva-expected {
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 3px;
+}
+
 @media (max-width: 1000px) {
+  .tabs { width: 100%; margin-left: 0; margin-top: 8px; }
+  .rubric-grid { grid-template-columns: 1fr; }
+  .topbar-inner { flex-wrap: wrap; }
   .main-layout { grid-template-columns: 1fr; }
   .sidebar { position: static; }
   .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }

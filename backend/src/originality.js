@@ -170,6 +170,7 @@ function analyzeOriginality({ allRel, fileRecords, fingerprintsByFile, singleTou
     fingerprintBlocks: fingerprint.length,
     similarSubmissions: similar,
     fingerprint,
+    boilerplateSetPaths: [...breakdown.boilerplateSet],
   };
 }
 

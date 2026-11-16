@@ -48,4 +48,24 @@ async function fetchRepoActivity(owner, repo) {
   return { pullRequests: pulls[0].status === "fulfilled" ? pulls[0].value : null };
 }
 
-module.exports = { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity };
+// GitHub permanently records a fork, so a submission that started as someone
+// else's finished project cannot hide it.
+function forkProvenance(metadata) {
+  const name = (r) => (r && r.full_name ? r.full_name : null);
+  return {
+    isFork: Boolean(metadata.fork),
+    parent: name(metadata.parent),
+    parentUrl: metadata.parent ? metadata.parent.html_url : null,
+    parentPushedAt: metadata.parent ? metadata.parent.pushed_at : null,
+    source: name(metadata.source),
+    sourceUrl: metadata.source ? metadata.source.html_url : null,
+    sourceOwner: metadata.source && metadata.source.owner ? metadata.source.owner.login : null,
+    sourceCreatedAt: metadata.source ? metadata.source.created_at : null,
+    forksOfThis: metadata.forks_count ?? 0,
+    createdAt: metadata.created_at || null,
+    isTemplate: Boolean(metadata.is_template),
+    generatedFromTemplate: name(metadata.template_repository),
+  };
+}
+
+module.exports = { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity, forkProvenance };

@@ -9,11 +9,17 @@ import Architecture from "./sections/Architecture";
 import { Security, Dependencies } from "./sections/Security";
 import { Testing, Hygiene } from "./sections/Hygiene";
 import Repository from "./sections/Repository";
+import { Provenance, ArchiveMatch, Churn, Granularity, Viva } from "./sections/Integrity";
 
 const NAV = [
   ["sec-overview", "Overview"],
   ["sec-authorship", "Authorship"],
+  ["sec-churn", "Churn"],
+  ["sec-granularity", "Granularity"],
+  ["sec-provenance", "Provenance"],
+  ["sec-archive", "Archive"],
   ["sec-originality", "Originality"],
+  ["sec-viva", "Viva sheet"],
   ["sec-quality", "Code quality"],
   ["sec-robustness", "Robustness"],
   ["sec-testing", "Testing"],
@@ -26,7 +32,7 @@ const NAV = [
 
 export default function Dashboard({ data, onReanalyze, busy }) {
   const { repo, summary } = data;
-  const legacy = !data.analysisVersion || data.analysisVersion < 3;
+  const legacy = !data.analysisVersion || data.analysisVersion < 4;
 
   return (
     <div className="dashboard">
@@ -68,7 +74,12 @@ export default function Dashboard({ data, onReanalyze, busy }) {
           </nav>
           <Overview data={data} />
           <Authorship data={data} />
+          <Churn data={data} />
+          <Granularity data={data} />
+          <Provenance data={data} />
+          <ArchiveMatch data={data} />
           <Originality data={data} />
+          <Viva data={data} />
           <Quality data={data} />
           <Robustness data={data} />
           <Testing data={data} />

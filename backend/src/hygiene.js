@@ -120,4 +120,134 @@ function findUnusedExports(exportsList, sourceFiles, entryFiles) {
   return { candidates: candidates.length, unused };
 }
 
-module.exports = { isTestFile, extractTodos, collectExports, findUnusedExports };
+// ---------------------------------------------------------------------------
+// Unused imports: a strong signal that a large template was pasted in wholesale
+// ---------------------------------------------------------------------------
+const JS_NAMED = /\bimport\s+(?:type\s+)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/;
+const JS_DEFAULT = /\bimport\s+(?:type\s+)?([A-Za-z_$][\w$]*)\s*(?:,\s*\{([^}]*)\})?\s*from\s*["']([^"']+)["']/;
+const JS_NAMESPACE = /\bimport\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']/;
+const JS_REQUIRE = /\b(?:const|let|var)\s+(?:\{([^}]*)\}|([A-Za-z_$][\w$]*))\s*=\s*require\s*\(\s*["']([^"']+)["']\s*\)/;
+const PY_FROM = /^\s*from\s+([\w.]+)\s+import\s+(.+)$/;
+const PY_IMPORT = /^\s*import\s+(.+)$/;
+
+const ALWAYS_USED = new Set(["React", "h", "Fragment", "jsx", "annotations", "__future__"]);
+
+function parseImportNames(rawLine, language) {
+  const names = [];
+  const add = (name, source) => {
+    const clean = String(name).trim().split(/\s+as\s+/).pop().trim();
+    if (clean && /^[A-Za-z_$][\w$]*$/.test(clean)) names.push({ name: clean, source });
+  };
+
+  if (language === "Python") {
+    const from = rawLine.match(PY_FROM);
+    if (from) {
+      if (from[2].trim() === "*") return [];
+      for (const part of from[2].replace(/[()]/g, "").split(",")) add(part, from[1]);
+      return names;
+    }
+    const plain = rawLine.match(PY_IMPORT);
+    if (plain && !/^\s*import\s+\*/.test(rawLine)) {
+      for (const part of plain[1].split(",")) {
+        const piece = part.trim();
+        if (/\s+as\s+/.test(piece)) add(piece, piece.split(/\s+as\s+/)[0].trim());
+        else add(piece.split(".")[0], piece);
+      }
+    }
+    return names;
+  }
+
+  let m = rawLine.match(JS_NAMESPACE);
+  if (m) {
+    add(m[1], m[2]);
+    return names;
+  }
+  m = rawLine.match(JS_NAMED);
+  if (m) {
+    for (const part of m[1].split(",")) add(part, m[2]);
+    return names;
+  }
+  m = rawLine.match(JS_DEFAULT);
+  if (m) {
+    add(m[1], m[3]);
+    if (m[2]) for (const part of m[2].split(",")) add(part, m[3]);
+    return names;
+  }
+  m = rawLine.match(JS_REQUIRE);
+  if (m) {
+    if (m[1]) for (const part of m[1].split(",")) add(part, m[3]);
+    else if (m[2]) add(m[2], m[3]);
+  }
+  return names;
+}
+
+// Modules whose job is to re-export: their imports are deliberately "unused".
+const REEXPORT_FILE = /(?:^|\/)(?:__init__\.py|compat\.py|_compat\.py|index\.[cm]?[jt]sx?|types?\.[jt]s|exports?\.[jt]s)$/i;
+
+function isReexportModule(relPath, rawLines, language) {
+  if (REEXPORT_FILE.test(relPath)) return true;
+  const text = rawLines.join("\n");
+  if (language === "Python") return /^\s*__all__\s*=/m.test(text);
+  return /\bexport\s+(?:\*|\{[^}]*\})\s*from\s*["']/.test(text);
+}
+
+// Counts identifier occurrences outside the import lines themselves.
+function findUnusedImports(relPath, rawLines, lines, language) {
+  if (isReexportModule(relPath, rawLines, language)) return [];
+  const imports = [];
+  const importLineIdx = new Set();
+  for (let i = 0; i < rawLines.length; i++) {
+    if (lines[i].kind !== "code") continue;
+    const found = parseImportNames(rawLines[i], language);
+    if (found.length) {
+      importLineIdx.add(i);
+      for (const f of found) imports.push({ ...f, line: i + 1 });
+    }
+  }
+  if (!imports.length) return [];
+
+  const counts = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].kind !== "code" || importLineIdx.has(i)) continue;
+    const tokens = lines[i].code.match(/[A-Za-z_$][\w$]*/g);
+    if (!tokens) continue;
+    for (const t of tokens) counts.set(t, (counts.get(t) || 0) + 1);
+  }
+
+  return imports
+    .filter((imp) => !ALWAYS_USED.has(imp.name) && !counts.has(imp.name))
+    .map((imp) => ({ file: relPath, name: imp.name, source: imp.source, line: imp.line, language }));
+}
+
+// ---------------------------------------------------------------------------
+// Test case counting: evidence that tests actually assert something
+// ---------------------------------------------------------------------------
+const TEST_CASE = [
+  /\b(?:it|test)\s*(?:\.\w+)?\s*\(\s*["'`]/g,
+  /\bdef\s+test_\w+\s*\(/g,
+  /@Test\b/g,
+  /\bfunc\s+Test\w+\s*\(/g,
+  /\[(?:Test|TestMethod|Fact)\]/g,
+];
+const ASSERTION = /\b(?:expect|assert|should|assertEquals|assertTrue|assertThat|assertRaises|XCTAssert)\b|\bt\.(?:Error|Fatal)f?\b/g;
+const SUITE = /\b(?:describe|context|suite)\s*\(\s*["'`]|\bclass\s+\w*Test\w*\b/g;
+
+function countTestEvidence(lines) {
+  let cases = 0;
+  let assertions = 0;
+  let suites = 0;
+  for (const l of lines) {
+    if (l.kind !== "code") continue;
+    for (const re of TEST_CASE) {
+      const m = l.code.match(re);
+      if (m) cases += m.length;
+    }
+    const a = l.code.match(ASSERTION);
+    if (a) assertions += a.length;
+    const s = l.code.match(SUITE);
+    if (s) suites += s.length;
+  }
+  return { cases, assertions, suites };
+}
+
+module.exports = { isTestFile, extractTodos, collectExports, findUnusedExports, findUnusedImports, countTestEvidence };

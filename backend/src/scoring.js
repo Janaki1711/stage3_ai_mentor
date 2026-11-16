@@ -15,10 +15,14 @@ function gradeFromScore(score) {
   return "F";
 }
 
-function computeScores(m) {
-  const { summary, functions: fn, duplication, naming, todos, testing, deadCode, secrets, dependencies, vulnerabilities, health, robustness, architecture, originality, authorship } = m;
+const { DEFAULT_WEIGHTS, CATEGORY_LABELS } = require("./rubric");
+
+function computeScores(m, weightOverrides) {
+  const { summary, functions: fn, duplication, naming, todos, testing, deadCode, secrets, dependencies, vulnerabilities, health, robustness, architecture, originality, authorship, provenance, archive } = m;
+  const weights = { ...DEFAULT_WEIGHTS, ...(weightOverrides || {}) };
   const cats = [];
-  const add = (key, label, weight, score, detail) => cats.push({ key, label, weight, score: score === null ? null : round(score), detail });
+  const add = (key, _label, _defaultWeight, score, detail) =>
+    cats.push({ key, label: CATEGORY_LABELS[key] || key, weight: weights[key] ?? 0, score: score === null ? null : round(score), detail });
 
   add("maintainability", "Maintainability", 9,
     summary.maintainabilityIndex === null ? null : lin(summary.maintainabilityIndex, 65, 30),
@@ -45,9 +49,19 @@ function computeScores(m) {
     add("structure", "Structure", 7, s, `Avg function ${fn.avgLength} lines, avg nesting ${fn.avgNesting}`);
   } else add("structure", "Structure", 7, null, "No functions analyzed");
 
-  add("testing", "Testing", 10,
-    testing.sourceLines ? (testing.hasTests ? lin(testing.testToSourceRatioPercent || 0, 40, 0) : 0) : null,
-    testing.hasTests ? `Test code is ${testing.testToSourceRatioPercent}% of source` : "No test files detected");
+  if (!testing.sourceLines) add("testing", "Testing", 10, null, "No source code analyzed");
+  else if (!testing.hasTests) add("testing", "Testing", 10, 0, "No test files detected");
+  else {
+    const ev = testing.evidence || { cases: 0, assertions: 0 };
+    // Size alone proves nothing: count real test cases and assertions too.
+    const parts = [
+      lin(testing.testToSourceRatioPercent || 0, 40, 0),
+      lin(ev.cases, 25, 0),
+      lin(testing.assertionsPerCase || 0, 2, 0),
+    ];
+    add("testing", "Testing", 10, avg(parts),
+      `${ev.cases} test case(s), ${ev.assertions} assertion(s), test code ${testing.testToSourceRatioPercent}% of source`);
+  }
 
   const vulnPenalty = vulnerabilities.available ? vulnerabilities.vulnerablePackages * 6 : 0;
   add("security", "Security", 9, clamp(100 - secrets.high * 25 - secrets.medium * 8 - Math.min(secrets.low, 5) - vulnPenalty),
@@ -62,8 +76,9 @@ function computeScores(m) {
   const hygieneParts = [lin(todos.densityPer1kLines, 1, 10), lin(naming.shortNamePercent, 0, 15)];
   if (naming.consistencyPercent !== null) hygieneParts.push(naming.consistencyPercent);
   if (deadCode.candidates >= 5) hygieneParts.push(lin(deadCode.unusedPercent, 10, 70));
+  hygieneParts.push(lin(deadCode.deadIndexPer1kLines || 0, 0, 12));
   add("hygiene", "Code Hygiene", 3, summary.totalCodeLines ? avg(hygieneParts) : null,
-    `${todos.densityPer1kLines} TODO markers per 1k lines`);
+    `${deadCode.unusedImportCount || 0} unused import(s), ${todos.densityPer1kLines} TODO markers per 1k lines`);
 
   // ---- Robustness -------------------------------------------------------
   if (summary.totalCodeLines) {
@@ -99,9 +114,44 @@ function computeScores(m) {
     const o = originality;
     const topMatch = o.similarSubmissions.length ? o.similarSubmissions[0].peakPercent : 0;
     const parts = [lin(o.effectivePercent, 70, 15), clamp(100 - topMatch * 2.5)];
-    add("originality", "Originality", 9, avg(parts),
-      `${o.effectiveCodeLines.toLocaleString()} student-written lines (${o.effectivePercent}% of non-test code)`);
+    let detail = `${o.effectiveCodeLines.toLocaleString()} student-written lines (${o.effectivePercent}% of non-test code)`;
+    if (archive && archive.available && archive.checked) {
+      parts.push(clamp(100 - archive.matchedLinePercent * 1.6));
+      detail += `, ${archive.matched} of ${archive.checked} files found in the public archive`;
+    }
+    add("originality", "Originality", 9, avg(parts), detail);
   } else add("originality", "Originality", 9, null, "Not enough source code to assess");
+
+  // ---- Code churn -------------------------------------------------------
+  if (authorship && authorship.available && authorship.churn && authorship.churn.insertions >= 100) {
+    const c = authorship.churn;
+    const parts = [lin(c.deletionPercent, 25, 0), lin(c.commitsWithDeletionsPercent, 50, 0)];
+    add("churn", "Code Churn", 6, avg(parts),
+      `${c.deletions.toLocaleString()} lines deleted against ${c.insertions.toLocaleString()} added (${c.deletionPercent}%)`);
+  } else add("churn", "Code Churn", 6, null, "Not enough history to measure churn");
+
+  // ---- Commit granularity ----------------------------------------------
+  if (authorship && authorship.available && authorship.granularity && authorship.granularity.analyzed >= 3) {
+    const g = authorship.granularity;
+    const parts = [g.atomicPercent, lin(g.largestCommit.share, 15, 80), lin(g.medianCommitSize, 40, 400)];
+    add("granularity", "Commit Granularity", 6, avg(parts),
+      `${g.atomicPercent}% of commits are small and focused, median ${g.medianCommitSize} lines`);
+  } else add("granularity", "Commit Granularity", 6, null, "Too few commits to assess granularity");
+
+  // ---- Provenance -------------------------------------------------------
+  if (provenance) {
+    let score = 100;
+    const notes = [];
+    if (provenance.isFork) {
+      score -= 55;
+      notes.push(`forked from ${provenance.source || provenance.parent || "another repository"}`);
+    }
+    if (provenance.generatedFromTemplate) {
+      score -= 20;
+      notes.push(`generated from template ${provenance.generatedFromTemplate}`);
+    }
+    add("provenance", "Provenance", 4, clamp(score), notes.length ? notes.join("; ") : "Independent repository, not a fork");
+  } else add("provenance", "Provenance", 4, null, "Provenance unavailable");
 
   // ---- Authorship & effort ----------------------------------------------
   if (authorship && authorship.available) {
@@ -113,18 +163,29 @@ function computeScores(m) {
       lin(a.commitsAnalyzed, 30, 2),
       clamp(100 - a.artifactFileCount * 2),
     ];
-    if (a.contributorCount > 1) parts.push(lin(a.topContributorShare, 60, 95));
+    // For a team, parity is measured on code written, not on commit counts:
+    // editing README lines must not read as an equal share of the work.
+    if (a.contributorCount > 1) {
+      const topCodeShare = Math.max(...a.contributors.map((c) => c.codeShare || 0));
+      parts.push(lin(a.topContributorShare, 60, 95), lin(topCodeShare, 60, 95));
+    }
     add("authorship", "Authorship & Effort", 9, avg(parts),
       `${a.commitsAnalyzed} commits by ${a.contributorCount} author(s) over ${a.spanDays} days`);
   } else add("authorship", "Authorship & Effort", 9, null, authorship ? authorship.reason : "Git history unavailable");
 
   add("health", "Repository Health", 3, repoHealthScore(health), health.license.present ? `License: ${health.license.spdx || "present"}` : "No license detected");
 
-  const scored = cats.filter((c) => c.score !== null);
+  const scored = cats.filter((c) => c.score !== null && c.weight > 0);
   const totalWeight = scored.reduce((s, c) => s + c.weight, 0);
   const overallScore = totalWeight ? round(scored.reduce((s, c) => s + c.score * c.weight, 0) / totalWeight) : 0;
 
-  return { categories: cats, overallScore, grade: gradeFromScore(overallScore), recommendations: buildRecommendations(m) };
+  return {
+    categories: cats,
+    overallScore,
+    grade: gradeFromScore(overallScore),
+    weightTotal: totalWeight,
+    recommendations: buildRecommendations(m),
+  };
 }
 
 function repoHealthScore(health) {
@@ -149,9 +210,52 @@ function repoHealthScore(health) {
 }
 
 function buildRecommendations(m) {
-  const { summary, functions: fn, duplication, todos, testing, secrets, dependencies, vulnerabilities, health, robustness, architecture, originality, authorship } = m;
+  const { summary, functions: fn, duplication, todos, testing, secrets, dependencies, vulnerabilities, health, robustness, architecture, originality, authorship, provenance, archive, deadCode } = m;
   const out = [];
   const rec = (severity, category, title, detail) => out.push({ severity, category, title, detail });
+
+  if (provenance && provenance.isFork) {
+    rec("high", "Provenance", "Submission is a GitHub fork",
+      `This repository was forked from ${provenance.source || provenance.parent || "another repository"}, so it started from someone else's project rather than from scratch.`);
+  }
+  if (archive && archive.available && archive.matched > 0) {
+    const top = archive.matches[0];
+    rec(archive.matchedLinePercent >= 30 ? "high" : "medium", "Originality", "Files found in the public code archive",
+      `${archive.matched} file(s) (${archive.matchedLinePercent}% of checked code) match content already published in Software Heritage, including ${top.path}. Open the archive link to see where it came from.`);
+  }
+  if (authorship && authorship.available && authorship.churn) {
+    const c = authorship.churn;
+    if (c.verdict === "no-deletions") {
+      rec("high", "Churn", "No code was ever deleted",
+        `${c.insertions.toLocaleString()} lines were added and none removed. Genuine development deletes and rewrites code, so this pattern suggests finished code was pasted in.`);
+    } else if (c.verdict === "very-low" || c.verdict === "low") {
+      rec("medium", "Churn", "Very little code was revised",
+        `Only ${c.deletionPercent}% of added lines were ever deleted, across ${c.commitsWithDeletionsPercent}% of commits. Expect more rewriting in work developed incrementally.`);
+    }
+  }
+  if (authorship && authorship.available && authorship.granularity && authorship.granularity.singleDump) {
+    const g = authorship.granularity;
+    rec("high", "Granularity", "Project arrived in one large commit",
+      `"${g.largestCommit.subject}" carries ${g.largestCommit.share}% of all changes (${g.largestCommit.added.toLocaleString()} lines across ${g.largestCommit.files} files). Expected practice is many small, logical commits.`);
+  }
+  if (authorship && authorship.available && authorship.contributorCount > 1) {
+    const sorted = [...authorship.contributors].sort((a, b) => (b.codeShare || 0) - (a.codeShare || 0));
+    const top = sorted[0];
+    const rest = sorted.slice(1);
+    const passengers = rest.filter((c) => (c.codeShare || 0) < 10);
+    if (top.codeShare >= 80 && passengers.length) {
+      rec("high", "Authorship", "Team contribution is heavily unbalanced",
+        `${top.name} wrote ${top.codeShare}% of the source code. ${passengers.map((p) => `${p.name} wrote ${p.codeShare}% (${p.codeWorkPercent}% of their edits were code)`).join("; ")}. Grade the members separately.`);
+    }
+  }
+  if (deadCode && deadCode.unusedImportCount >= 8) {
+    rec("medium", "Hygiene", "Many imports are never used",
+      `${deadCode.unusedImportCount} unused import(s) across ${deadCode.unusedImportFiles} file(s). Large blocks of unused imports usually come with pasted template code.`);
+  }
+  if (testing && testing.hasTests && testing.evidence && testing.evidence.assertions === 0) {
+    rec("high", "Testing", "Test files contain no assertions",
+      `${testing.testFiles} test file(s) were found but no assertions were detected, so the tests do not actually verify behaviour.`);
+  }
 
   const byType = (type) => (robustness ? robustness.groups.find((g) => g.type === type) : null);
   const conflicts = byType("merge-conflict");

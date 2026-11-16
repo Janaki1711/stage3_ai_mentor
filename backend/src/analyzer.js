@@ -3,7 +3,7 @@ const path = require("path");
 
 const { preprocess, computeFunctionMetrics, analyzeNaming } = require("./codeMetrics");
 const { DuplicationDetector, normalizeCodeLines } = require("./duplication");
-const { isTestFile, extractTodos, collectExports, findUnusedExports } = require("./hygiene");
+const { isTestFile, extractTodos, collectExports, findUnusedExports, findUnusedImports, countTestEvidence } = require("./hygiene");
 const { scanSecrets, scanFilename } = require("./secrets");
 const { scanPatterns, checkStructure, summarizeFindings } = require("./patterns");
 const { extractImports } = require("./architecture");
@@ -121,6 +121,9 @@ function analyzeRepository(rootDir) {
   const importsByFile = new Map();
   const sourceFilePaths = [];
   const godFiles = [];
+  const unusedImports = [];
+  const archiveCandidates = [];
+  const testEvidence = { cases: 0, assertions: 0, suites: 0 };
   let magicNumbers = 0;
   let longParamCount = 0;
   let envUsage = false;
@@ -199,6 +202,10 @@ function analyzeRepository(rootDir) {
       if (isTest) {
         testing.testFiles++;
         testing.testLines += code;
+        const ev = countTestEvidence(lines);
+        testEvidence.cases += ev.cases;
+        testEvidence.assertions += ev.assertions;
+        testEvidence.suites += ev.suites;
       } else {
         testing.sourceFiles++;
         testing.sourceLines += code;
@@ -218,6 +225,8 @@ function analyzeRepository(rootDir) {
       if (!envUsage && ENV_USAGE.test(text)) envUsage = true;
       importsByFile.set(rel, extractImports(rawLines, lines, language));
       sourceFilePaths.push(rel);
+      unusedImports.push(...findUnusedImports(rel, rawLines, lines, language));
+      archiveCandidates.push({ path: rel, abs, codeLines: code, isTest, language });
 
       const naming = analyzeNaming(lines, language);
       const nb = (namingByLang[language] ||= { camel: 0, snake: 0, pascal: 0, constant: 0, neutral: 0, short: 0, total: 0 });
@@ -380,6 +389,8 @@ function analyzeRepository(rootDir) {
   };
   const testResult = {
     ...testing,
+    evidence: testEvidence,
+    assertionsPerCase: testEvidence.cases ? r2(testEvidence.assertions / testEvidence.cases) : 0,
     hasTests: testing.testFiles > 0,
     testToSourceRatioPercent: testing.sourceLines ? r1((testing.testLines / testing.sourceLines) * 100) : null,
     hasCI: flags.hasCI,
@@ -391,11 +402,17 @@ function analyzeRepository(rootDir) {
   // Unused code (heuristic)
   const entryFiles = readEntryFiles(rootDir, allRel);
   const { candidates, unused } = findUnusedExports(exportsList, exportSources, entryFiles);
+  const importFiles = new Set(unusedImports.map((i) => i.file));
   const deadCode = {
     candidates,
     unusedCount: unused.length,
     unusedPercent: candidates ? r1((unused.length / candidates) * 100) : 0,
     items: unused.slice(0, 15).map((e) => ({ file: e.file, name: e.name, line: e.line, kind: e.kind })),
+    unusedImportCount: unusedImports.length,
+    unusedImportFiles: importFiles.size,
+    unusedImports: unusedImports.slice(0, 20),
+    // Unused exports plus unused imports, relative to the code that is there.
+    deadIndexPer1kLines: totalCodeLines ? r2(((unused.length + unusedImports.length) / totalCodeLines) * 1000) : 0,
   };
 
   // Secrets
@@ -462,6 +479,8 @@ function analyzeRepository(rootDir) {
       fingerprintsByFile: dup.fingerprints,
       fileRecords: fileReports.map((f) => ({ path: f.path, codeLines: f.codeLines, isTest: f.isTest, language: f.language })),
       godFiles,
+      archiveCandidates,
+      functionStats: fnStats,
     },
   };
 }
