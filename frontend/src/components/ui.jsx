@@ -1,3 +1,6 @@
+import { createContext, useContext, useEffect, useId, useState } from "react";
+import { SECTIONS, lookupMetric } from "../glossary";
+
 export const fmt = (n) => (n === null || n === undefined ? "n/a" : Number(n).toLocaleString());
 
 export function scoreTone(score) {
@@ -7,39 +10,116 @@ export function scoreTone(score) {
   return "danger";
 }
 
-export function Card({ title, subtitle, action, children, className = "" }) {
+// ---------------------------------------------------------------------------
+// Tooltips
+// ---------------------------------------------------------------------------
+export function Info({ what, good, label }) {
+  const id = useId();
+  if (!what) return null;
   return (
-    <div className={`card ${className}`}>
-      {(title || action) && (
-        <div className="card-head">
-          <div>
-            {title && <h3 className="card-title">{title}</h3>}
-            {subtitle && <div className="card-sub">{subtitle}</div>}
-          </div>
-          {action}
-        </div>
-      )}
-      {children}
+    <span className="info" tabIndex={0} aria-describedby={id} aria-label={label ? `About ${label}` : "More information"}>
+      <span className="info-icon" aria-hidden="true">i</span>
+      <span className="info-pop" role="tooltip" id={id}>
+        <span className="info-what">{what}</span>
+        {good && <span className="info-good"><strong>How to read it:</strong> {good}</span>}
+      </span>
+    </span>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Collapsing everything at once
+// ---------------------------------------------------------------------------
+const CollapseContext = createContext({ version: 0, openAll: true });
+
+export function CollapseProvider({ version, openAll, children }) {
+  return <CollapseContext.Provider value={{ version, openAll }}>{children}</CollapseContext.Provider>;
+}
+
+function useCollapseState(defaultOpen) {
+  const { version, openAll } = useContext(CollapseContext);
+  const [open, setOpen] = useState(defaultOpen);
+  useEffect(() => {
+    if (version > 0) setOpen(openAll);
+  }, [version, openAll]);
+  return [open, setOpen];
+}
+
+export function Chevron({ open }) {
+  return (
+    <svg className={`chevron ${open ? "open" : ""}`} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="6 9 12 15 18 9" />
+    </svg>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+export function Card({ title, subtitle, action, children, className = "", info, collapsible = false, defaultOpen = true, badge }) {
+  const [open, setOpen] = useCollapseState(defaultOpen);
+  const isOpen = !collapsible || open;
+  const head = (
+    <div className="card-head">
+      <div>
+        {title && (
+          <h3 className="card-title">
+            {title}
+            {info && <Info {...info} label={typeof title === "string" ? title : undefined} />}
+          </h3>
+        )}
+        {subtitle && <div className="card-sub">{subtitle}</div>}
+      </div>
+      <div className="card-actions">
+        {badge}
+        {action}
+        {collapsible && <Chevron open={open} />}
+      </div>
+    </div>
+  );
+  return (
+    <div className={`card ${collapsible ? "card-collapsible" : ""} ${className}`}>
+      {(title || action || subtitle) &&
+        (collapsible ? (
+          <button type="button" className="card-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+            {head}
+          </button>
+        ) : (
+          head
+        ))}
+      {isOpen && <div className="card-body">{children}</div>}
     </div>
   );
 }
 
 export function Section({ id, title, description, children }) {
+  const [open, setOpen] = useCollapseState(true);
+  const info = SECTIONS[id];
   return (
     <section id={id} className="section">
-      <div className="section-head">
-        <h2>{title}</h2>
-        {description && <p>{description}</p>}
-      </div>
-      {children}
+      <button type="button" className="section-head section-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <span>
+          <h2>
+            {title}
+            {info && <Info {...info} label={title} />}
+          </h2>
+          {description && <p>{description}</p>}
+        </span>
+        <Chevron open={open} />
+      </button>
+      {open && children}
     </section>
   );
 }
 
-export function Kpi({ label, value, hint, tone }) {
+export function Kpi({ label, value, hint, tone, info }) {
+  const meta = info || lookupMetric(label);
   return (
     <div className="kpi">
-      <div className="kpi-label">{label}</div>
+      <div className="kpi-label">
+        {label}
+        {meta && <Info {...meta} label={label} />}
+      </div>
       <div className={`kpi-value ${tone ? `tone-${tone}` : ""}`}>{value}</div>
       {hint && <div className="kpi-hint">{hint}</div>}
     </div>
@@ -68,32 +148,50 @@ export function StatLine({ label, value }) {
   );
 }
 
-export function DataTable({ columns, rows, empty = "Nothing to show." }) {
+// Tables show the first rows and let the reader expand the rest, so a long
+// list never pushes the rest of the report out of view.
+export function DataTable({ columns, rows, empty = "Nothing to show.", limit = 5 }) {
+  const [expanded, setExpanded] = useState(false);
+  const { version, openAll } = useContext(CollapseContext);
+  useEffect(() => {
+    if (version > 0) setExpanded(openAll);
+  }, [version, openAll]);
+
   if (!rows || rows.length === 0) return <div className="table-empty">{empty}</div>;
+  const limited = limit && rows.length > limit && !expanded;
+  const visible = limited ? rows.slice(0, limit) : rows;
+
   return (
-    <div className="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            {columns.map((c) => (
-              <th key={c.key} className={c.num ? "num" : ""}>
-                {c.label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row, i) => (
-            <tr key={i}>
+    <div>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
               {columns.map((c) => (
-                <td key={c.key} className={`${c.num ? "num" : ""} ${c.path ? "path-cell" : ""}`} title={c.path ? String(row[c.key]) : undefined}>
-                  {c.render ? c.render(row) : row[c.key]}
-                </td>
+                <th key={c.key} className={c.num ? "num" : ""}>
+                  {c.label}
+                </th>
               ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {visible.map((row, i) => (
+              <tr key={i}>
+                {columns.map((c) => (
+                  <td key={c.key} className={`${c.num ? "num" : ""} ${c.path ? "path-cell" : ""}`} title={c.path ? String(row[c.key]) : undefined}>
+                    {c.render ? c.render(row) : row[c.key]}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {limit && rows.length > limit && (
+        <button type="button" className="table-more" onClick={() => setExpanded((v) => !v)}>
+          {expanded ? "Show fewer" : `Show all ${rows.length} rows`}
+        </button>
+      )}
     </div>
   );
 }

@@ -48,6 +48,23 @@ async function fetchRepoActivity(owner, repo) {
   return { pullRequests: pulls[0].status === "fulfilled" ? pulls[0].value : null };
 }
 
+// The language bar GitHub shows on the repository page, as byte shares. Fetched
+// so the dashboard can show both side by side.
+async function fetchRepoLanguages(owner, repo) {
+  try {
+    const res = await ghGet(`/repos/${owner}/${repo}/languages`);
+    if (!res.ok) return null;
+    const bytes = await res.json();
+    const total = Object.values(bytes).reduce((s, n) => s + n, 0);
+    if (!total) return [];
+    return Object.entries(bytes)
+      .map(([language, b]) => ({ language, bytes: b, percent: Math.round((b / total) * 1000) / 10 }))
+      .sort((a, b) => b.bytes - a.bytes);
+  } catch {
+    return null;
+  }
+}
+
 // GitHub permanently records a fork, so a submission that started as someone
 // else's finished project cannot hide it.
 function forkProvenance(metadata) {
@@ -68,4 +85,4 @@ function forkProvenance(metadata) {
   };
 }
 
-module.exports = { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity, forkProvenance };
+module.exports = { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity, fetchRepoLanguages, forkProvenance };

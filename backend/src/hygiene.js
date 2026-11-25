@@ -191,8 +191,11 @@ function isReexportModule(relPath, rawLines, language) {
   return /\bexport\s+(?:\*|\{[^}]*\})\s*from\s*["']/.test(text);
 }
 
+const IMPORT_AWARE = new Set(["JavaScript", "TypeScript", "Python"]);
+
 // Counts identifier occurrences outside the import lines themselves.
 function findUnusedImports(relPath, rawLines, lines, language) {
+  if (!IMPORT_AWARE.has(language)) return [];
   if (isReexportModule(relPath, rawLines, language)) return [];
   const imports = [];
   const importLineIdx = new Set();
@@ -250,4 +253,52 @@ function countTestEvidence(lines) {
   return { cases, assertions, suites };
 }
 
-module.exports = { isTestFile, extractTodos, collectExports, findUnusedExports, findUnusedImports, countTestEvidence };
+// ---------------------------------------------------------------------------
+// Never-referenced functions, for every language
+// ---------------------------------------------------------------------------
+// Names a runtime, framework or OS calls by convention rather than by code in
+// the repository, so they are never "unused".
+const CONVENTIONAL_NAMES = new Set([
+  "main", "WinMain", "wmain", "init", "setup", "loop", "run", "call", "handle", "handler", "execute", "start", "stop",
+  "constructor", "toString", "equals", "hashCode", "compareTo", "clone", "finalize", "close", "dispose", "Dispose",
+  "onCreate", "onStart", "onResume", "onPause", "onStop", "onDestroy", "onClick", "onBind", "onReceive", "render",
+  "componentDidMount", "componentWillUnmount", "ngOnInit", "ngOnDestroy", "setUp", "tearDown", "setUpClass", "tearDownClass",
+  "ServeHTTP", "String", "Error", "Len", "Less", "Swap", "Read", "Write", "MarshalJSON", "UnmarshalJSON", "Drop", "fmt", "new",
+  "default", "from", "into", "deref", "build", "configure", "get", "post", "put", "delete", "patch", "index", "show",
+]);
+
+function isConventional(def) {
+  const n = def.name;
+  if (!n || /^</.test(n) || n.includes(".") || n.length < 3) return true;
+  if (CONVENTIONAL_NAMES.has(n)) return true;
+  if (/^__\w+__$/.test(n)) return true; // Python dunder methods
+  if (/^(test|Test)/.test(n)) return true;
+  return false;
+}
+
+function findUnusedFunctions(defs, files) {
+  const candidates = defs.filter((d) => !isTestFile(d.file) && !d.annotated && !d.override && !isConventional(d));
+  if (!candidates.length) return { candidates: 0, unused: [] };
+
+  const wanted = new Set(candidates.map((d) => d.name));
+  const occurrences = new Map();
+  for (const f of files) {
+    const re = /[A-Za-z_$][\w$]*/g;
+    let m;
+    while ((m = re.exec(f.text))) {
+      if (wanted.has(m[0])) occurrences.set(m[0], (occurrences.get(m[0]) || 0) + 1);
+    }
+  }
+
+  // Each definition of a name accounts for one occurrence; anything beyond
+  // that is a reference (a call, a callback registration, a decorator use).
+  const definitions = new Map();
+  for (const d of defs) definitions.set(d.name, (definitions.get(d.name) || 0) + 1);
+
+  const unused = candidates.filter((d) => (occurrences.get(d.name) || 0) - (definitions.get(d.name) || 0) <= 0);
+  return { candidates: candidates.length, unused };
+}
+
+module.exports = {
+  isTestFile, extractTodos, collectExports, findUnusedExports, findUnusedImports, findUnusedFunctions, countTestEvidence,
+};

@@ -1,5 +1,7 @@
+import { useState } from "react";
 import ScoreGauge from "./ScoreGauge";
-import { Card } from "./ui";
+import { Card, CollapseProvider } from "./ui";
+import { SECTIONS } from "../glossary";
 import Overview from "./sections/Overview";
 import Quality from "./sections/Quality";
 import Authorship from "./sections/Authorship";
@@ -30,9 +32,12 @@ const NAV = [
   ["sec-repository", "Repository"],
 ];
 
+const CURRENT_VERSION = 5;
+
 export default function Dashboard({ data, onReanalyze, busy }) {
   const { repo, summary } = data;
-  const legacy = !data.analysisVersion || data.analysisVersion < 4;
+  const legacy = !data.analysisVersion || data.analysisVersion < CURRENT_VERSION;
+  const [collapse, setCollapse] = useState({ version: 0, openAll: true });
 
   return (
     <div className="dashboard">
@@ -64,13 +69,21 @@ export default function Dashboard({ data, onReanalyze, busy }) {
           </button>
         </div>
       ) : (
-        <>
+        <CollapseProvider version={collapse.version} openAll={collapse.openAll}>
           <nav className="section-nav" aria-label="Dashboard sections">
             {NAV.map(([id, label]) => (
-              <a key={id} href={`#${id}`}>
+              <a key={id} href={`#${id}`} title={SECTIONS[id] ? SECTIONS[id].what : undefined}>
                 {label}
               </a>
             ))}
+            <span className="nav-tools">
+              <button type="button" onClick={() => setCollapse((c) => ({ version: c.version + 1, openAll: false }))}>
+                Collapse all
+              </button>
+              <button type="button" onClick={() => setCollapse((c) => ({ version: c.version + 1, openAll: true }))}>
+                Expand all
+              </button>
+            </span>
           </nav>
           <Overview data={data} />
           <Authorship data={data} />
@@ -88,7 +101,7 @@ export default function Dashboard({ data, onReanalyze, busy }) {
           <Architecture data={data} />
           <Hygiene data={data} />
           <Repository data={data} />
-        </>
+        </CollapseProvider>
       )}
     </div>
   );

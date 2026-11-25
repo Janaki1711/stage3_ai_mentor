@@ -119,6 +119,13 @@ function computeScores(m, weightOverrides) {
       parts.push(clamp(100 - archive.matchedLinePercent * 1.6));
       detail += `, ${archive.matched} of ${archive.checked} files found in the public archive`;
     }
+    // Edited copies slip past exact hashing, so repositories that share several
+    // distinctive lines with this one count against it too.
+    if (archive && archive.nearMatch && archive.nearMatch.candidates && archive.nearMatch.candidates.length) {
+      const strongest = Math.max(...archive.nearMatch.candidates.map((c) => c.matchedLines));
+      parts.push(clamp(100 - strongest * 12));
+      detail += `, ${archive.nearMatch.candidates.length} possible source repo(s) for edited code`;
+    }
     add("originality", "Originality", 9, avg(parts), detail);
   } else add("originality", "Originality", 9, null, "Not enough source code to assess");
 
@@ -217,6 +224,16 @@ function buildRecommendations(m) {
   if (provenance && provenance.isFork) {
     rec("high", "Provenance", "Submission is a GitHub fork",
       `This repository was forked from ${provenance.source || provenance.parent || "another repository"}, so it started from someone else's project rather than from scratch.`);
+  }
+  if (archive && archive.nearMatch && archive.nearMatch.candidates && archive.nearMatch.candidates.length) {
+    const c = archive.nearMatch.candidates[0];
+    rec(c.matchedLines >= 3 ? "high" : "medium", "Originality", "Edited code resembles a public repository",
+      `${c.repo} contains ${c.matchedLines} of this submission's distinctive lines (in ${c.matchedFiles.slice(0, 2).join(", ")}) even though no file matches exactly. Compare the two projects directly.`);
+  }
+  const disguised = originality && originality.similarSubmissions.find((s) => s.disguised);
+  if (disguised) {
+    rec("high", "Originality", "Same code structure as another submission",
+      `${disguised.structuralPercent}% of this submission's code structure matches ${disguised.fullName}, but only ${disguised.similarityPercent}% matches exactly. That pattern is typical of a copy with renamed variables.`);
   }
   if (archive && archive.available && archive.matched > 0) {
     const top = archive.matches[0];

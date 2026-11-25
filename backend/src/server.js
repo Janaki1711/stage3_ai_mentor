@@ -12,16 +12,17 @@ const { analyzeGitHistory } = require("./gitHistory");
 const { analyzeArchitecture } = require("./architecture");
 const { analyzeOriginality } = require("./originality");
 const { checkArchive } = require("./softwareHeritage");
+const { colorFor } = require("./languages");
 const { buildVivaSheet } = require("./viva");
 const { computeScores } = require("./scoring");
-const { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity, forkProvenance } = require("./github");
+const { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity, fetchRepoLanguages, forkProvenance } = require("./github");
 const { BUILT_IN, DEFAULT_WEIGHTS, validateRubric, normalizeWeights } = require("./rubric");
 const { parseRoster } = require("./roster");
 const store = require("./db");
 
 const app = express();
 const PORT = process.env.PORT || 4000;
-const ANALYSIS_VERSION = 4;
+const ANALYSIS_VERSION = 5;
 const FULL_HISTORY_MAX_KB = 300000;
 
 app.use(cors());
@@ -81,6 +82,7 @@ async function runAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
 
     fs.mkdirSync(tempDir, { recursive: true });
     const activityPromise = fetchRepoActivity(owner, repo);
+    const languagesPromise = fetchRepoLanguages(owner, repo);
 
     const shallow = (metadata.size || 0) > FULL_HISTORY_MAX_KB;
     const cloneOptions = shallow ? ["--depth", "100", "--single-branch", "--no-tags"] : ["--single-branch", "--no-tags"];
@@ -121,8 +123,8 @@ async function runAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
       (c) => !c.isTest && !originality.boilerplateSetPaths.includes(c.path)
     );
     const archive = skipArchive
-      ? { available: false, checked: 0, matched: 0, matches: [], reason: "Archive lookup skipped for this run." }
-      : await checkArchive(archiveTargets);
+      ? { available: false, checked: 0, matched: 0, matches: [], reason: "Archive lookup skipped for this run.", nearMatch: { attempted: false } }
+      : await checkArchive(archiveTargets, { git, ownRepo: `${owner}/${repo}` });
 
     const viva = await buildVivaSheet(git, internals.functionStats, { hasHistory: authorship.available });
 
@@ -134,6 +136,8 @@ async function runAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
       weights
     );
 
+    const githubLanguages = await languagesPromise;
+    analysis.languages.github = githubLanguages && githubLanguages.map((l) => ({ ...l, color: colorFor(l.language) }));
     const { fingerprint, boilerplateSetPaths, ...originalityPublic } = originality;
     if (authorship.available) delete authorship.singleTouchFiles;
 
@@ -175,7 +179,7 @@ async function runAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
       result,
     });
 
-    if (fingerprint.length) {
+    if (fingerprint.exact.length + fingerprint.structural.length) {
       try {
         store.saveFingerprint(result.repo.url, fingerprint);
       } catch (err) {

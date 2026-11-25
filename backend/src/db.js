@@ -60,6 +60,12 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_batch_items_batch ON batch_items(batch_id);
 `);
 
+// Older databases predate structural fingerprints; their rows are exact ones.
+if (!db.prepare("PRAGMA table_info(fingerprints)").all().some((c) => c.name === "kind")) {
+  db.exec("ALTER TABLE fingerprints ADD COLUMN kind TEXT NOT NULL DEFAULT 'exact'");
+}
+db.exec("CREATE INDEX IF NOT EXISTS idx_fingerprints_kind_hash ON fingerprints(kind, hash)");
+
 const CHUNK = 800;
 
 function saveAnalysis({ repoUrl, repoName, owner, defaultBranch, stars, result }) {
@@ -83,58 +89,86 @@ function listAnalyses(limit = 20) {
     .all(limit);
 }
 
-// Counts how many of this submission's code blocks also appear in each other
-// repository that has been analyzed before.
-function findSimilar(hashes, repoUrl) {
-  const totals = new Map(
-    db.prepare("SELECT repo_url, COUNT(*) AS total FROM fingerprints WHERE repo_url != ? GROUP BY repo_url").all(repoUrl).map((r) => [r.repo_url, r.total])
-  );
-  if (totals.size === 0) return [];
+const pct = (n, d) => Math.round((n / Math.max(1, d)) * 1000) / 10;
 
+function sharedCounts(kind, hashes, repoUrl) {
   const shared = new Map();
   for (let i = 0; i < hashes.length; i += CHUNK) {
     const slice = hashes.slice(i, i + CHUNK);
     const placeholders = slice.map(() => "?").join(",");
     const rows = db
-      .prepare(`SELECT repo_url, COUNT(DISTINCT hash) AS n FROM fingerprints WHERE repo_url != ? AND hash IN (${placeholders}) GROUP BY repo_url`)
-      .all(repoUrl, ...slice);
+      .prepare(`SELECT repo_url, COUNT(DISTINCT hash) AS n FROM fingerprints WHERE kind = ? AND repo_url != ? AND hash IN (${placeholders}) GROUP BY repo_url`)
+      .all(kind, repoUrl, ...slice);
     for (const r of rows) shared.set(r.repo_url, (shared.get(r.repo_url) || 0) + r.n);
   }
+  return shared;
+}
+
+function totalsFor(kind, repoUrl) {
+  return new Map(
+    db.prepare("SELECT repo_url, COUNT(*) AS total FROM fingerprints WHERE kind = ? AND repo_url != ? GROUP BY repo_url")
+      .all(kind, repoUrl)
+      .map((r) => [r.repo_url, r.total])
+  );
+}
+
+// Compares this submission with every other analyzed repository twice: on the
+// exact code (copy-paste), and on its structure with names stripped out
+// (a copy whose variables were renamed or whose formatting was changed).
+function findSimilar({ exact, structural }, repoUrl) {
+  const exactTotals = totalsFor("exact", repoUrl);
+  const structTotals = totalsFor("structural", repoUrl);
+  if (!exactTotals.size && !structTotals.size) return [];
+
+  const exactShared = exact.length ? sharedCounts("exact", exact, repoUrl) : new Map();
+  const structShared = structural.length ? sharedCounts("structural", structural, repoUrl) : new Map();
 
   const names = new Map(
     db.prepare("SELECT repo_url, MAX(created_at) AS created_at, owner, repo_name FROM analyses GROUP BY repo_url").all().map((r) => [r.repo_url, r])
   );
 
-  return [...shared.entries()]
-    .map(([url, n]) => {
+  const urls = new Set([...exactShared.keys(), ...structShared.keys()]);
+  return [...urls]
+    .map((url) => {
       const meta = names.get(url) || {};
+      const n = exactShared.get(url) || 0;
+      const s = structShared.get(url) || 0;
       // Two different questions, both useful to a grader: how much of THIS
       // submission appears elsewhere, and how much of the OTHER one is here.
-      const similarityPercent = Math.round((n / Math.max(1, hashes.length)) * 1000) / 10;
-      const coveragePercent = Math.round((n / Math.max(1, totals.get(url) || 0)) * 1000) / 10;
+      const similarityPercent = pct(n, exact.length);
+      const coveragePercent = pct(n, exactTotals.get(url));
+      const structuralPercent = pct(s, structural.length);
+      const structuralCoverage = pct(s, structTotals.get(url));
+      const peakPercent = Math.max(similarityPercent, coveragePercent, structuralPercent, structuralCoverage);
       return {
         repoUrl: url,
         fullName: meta.owner && meta.repo_name ? `${meta.owner}/${meta.repo_name}` : url,
         analyzedAt: meta.created_at || null,
         sharedBlocks: n,
-        ownBlocks: hashes.length,
-        otherBlocks: totals.get(url) || 0,
+        sharedStructuralBlocks: s,
+        ownBlocks: exact.length,
+        otherBlocks: exactTotals.get(url) || 0,
         similarityPercent,
         coveragePercent,
-        peakPercent: Math.max(similarityPercent, coveragePercent),
+        structuralPercent,
+        structuralCoverage,
+        peakPercent,
+        // Structure matches far beyond exact matches means the copy was edited.
+        disguised: Math.max(structuralPercent, structuralCoverage) >= 20 && Math.max(structuralPercent, structuralCoverage) >= 2 * Math.max(similarityPercent, coveragePercent, 1),
       };
     })
-    .filter((m) => m.peakPercent >= 8 && m.sharedBlocks >= 10)
+    .filter((m) => m.peakPercent >= 8 && m.sharedBlocks + m.sharedStructuralBlocks >= 10)
     .sort((a, b) => b.peakPercent - a.peakPercent)
     .slice(0, 10);
 }
 
-function saveFingerprint(repoUrl, hashes) {
+function saveFingerprint(repoUrl, { exact, structural }) {
   const del = db.prepare("DELETE FROM fingerprints WHERE repo_url = ?");
-  const ins = db.prepare("INSERT INTO fingerprints (repo_url, hash) VALUES (?, ?)");
+  const ins = db.prepare("INSERT INTO fingerprints (repo_url, hash, kind) VALUES (?, ?, ?)");
   db.transaction(() => {
     del.run(repoUrl);
-    for (const h of hashes) ins.run(repoUrl, h);
+    for (const h of exact) ins.run(repoUrl, h, "exact");
+    for (const h of structural) ins.run(repoUrl, h, "structural");
   })();
 }
 

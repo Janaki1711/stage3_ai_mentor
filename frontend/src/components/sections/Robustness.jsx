@@ -47,7 +47,7 @@ export default function Robustness({ data }) {
       )}
 
       <div className="grid grid-2">
-        <Card title="Example occurrences" subtitle="Up to five samples per category.">
+        <Card title="Example occurrences" subtitle="Up to five samples per category." collapsible defaultOpen={false}>
           <DataTable
             columns={[
               { key: "groupLabel", label: "Issue" },

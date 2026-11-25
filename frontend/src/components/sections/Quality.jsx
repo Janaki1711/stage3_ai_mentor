@@ -1,5 +1,5 @@
-import { Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { Badge, Card, DataTable, Kpi, ProgressBar, Section, StatLine, chartAxis, chartColors, chartTooltip, fmt, scoreTone } from "../ui";
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Badge, Card, DataTable, Kpi, ProgressBar, Section, StatLine, chartAxis, chartTooltip, fmt } from "../ui";
 
 const functionColumns = [
   { key: "name", label: "Function", render: (r) => <span className="mono">{r.name}</span> },
@@ -10,10 +10,39 @@ const functionColumns = [
   { key: "nesting", label: "Nesting", num: true },
 ];
 
+const FALLBACK_COLORS = ["#2457d6", "#0e9f8e", "#e08a1e", "#8b5cf6", "#d6456b", "#3aa0e8", "#7cb342", "#5b6678"];
+
+function LanguageBar({ items, title, note }) {
+  const shown = items.filter((l) => l.percent >= 0.05);
+  const other = Math.round((100 - shown.reduce((s, l) => s + l.percent, 0)) * 10) / 10;
+  const rows = other >= 0.1 ? [...shown, { language: "Other", percent: other, color: "#ededed" }] : shown;
+  return (
+    <div>
+      <div className="kpi-label">{title}</div>
+      <div className="lang-bar" role="img" aria-label={`${title}: ${rows.map((l) => `${l.language} ${l.percent}%`).join(", ")}`}>
+        {rows.map((l, i) => (
+          <span key={l.language} title={`${l.language} ${l.percent}%`} style={{ width: `${l.percent}%`, background: l.color || FALLBACK_COLORS[i % FALLBACK_COLORS.length] }} />
+        ))}
+      </div>
+      <div className="lang-legend">
+        {rows.map((l, i) => (
+          <span key={l.language}>
+            <i className="lang-dot" style={{ background: l.color || FALLBACK_COLORS[i % FALLBACK_COLORS.length] }} />
+            <span className="lang-name">{l.language}</span>
+            <span className="lang-pct">{l.percent}%</span>
+          </span>
+        ))}
+      </div>
+      {note && <p className="footnote">{note}</p>}
+    </div>
+  );
+}
+
 export default function Quality({ data }) {
-  const { summary, languageBreakdown, functions: fn, duplication, largestFiles, mostComplexFiles } = data;
-  const languageData = languageBreakdown.map((l) => ({ name: l.language, lines: l.totalLines, files: l.files }));
+  const { summary, languageBreakdown, languages, functions: fn, duplication, largestFiles, mostComplexFiles } = data;
   const dupTone = duplication.duplicationPercent >= 10 ? "danger" : duplication.duplicationPercent >= 5 ? "warning" : "success";
+  const codeByLanguage = languageBreakdown.map((l) => ({ name: l.language, lines: l.codeLines }));
+  const github = languages && languages.github;
 
   return (
     <Section id="sec-quality" title="Code quality" description="Function-level structure, complexity, nesting and duplication across source files (tests excluded from function metrics).">
@@ -25,31 +54,36 @@ export default function Quality({ data }) {
       </div>
 
       <div className="grid grid-2">
-        <Card title="Lines of code by language">
-          <div style={{ height: 260 }}>
+        <Card
+          title="Language mix"
+          subtitle="Measured by file size on the student's own code, the same way GitHub's language bar is."
+          info={{
+            what: "Share of each programming language by bytes. Documentation, data files such as JSON, vendored libraries and generated files are excluded, and C++ headers are not mistaken for C, following GitHub Linguist's rules.",
+            good: "Should closely match the bar on the repository's GitHub page. Differences usually come from files the student marked in .gitattributes.",
+          }}
+        >
+          <LanguageBar items={languages.computed} title="This analyzer" />
+          {github && github.length > 0 && (
+            <div style={{ marginTop: 14 }}>
+              <LanguageBar items={github} title="GitHub reports" note="Fetched live from GitHub for comparison." />
+            </div>
+          )}
+        </Card>
+
+        <Card
+          title="Code lines by language"
+          subtitle="Lines of code, excluding blank lines and comments."
+          info={{ what: "Counts non-blank, non-comment lines in the student's source, test, markup and script files. HTML or Markdown only appear here when they are the project's real code.", good: "Use the language mix for proportions and this chart for absolute size." }}
+        >
+          <div style={{ height: 230 }}>
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={languageData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+              <BarChart data={codeByLanguage} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e8ecf3" vertical={false} />
                 <XAxis dataKey="name" {...chartAxis} tickLine={false} />
                 <YAxis {...chartAxis} tickLine={false} axisLine={false} />
                 <Tooltip {...chartTooltip} cursor={{ fill: "#f1f4fa" }} />
-                <Bar isAnimationActive={false} dataKey="lines" name="Lines" fill="#2457d6" radius={[4, 4, 0, 0]} />
+                <Bar isAnimationActive={false} dataKey="lines" name="Code lines" fill="#2457d6" radius={[4, 4, 0, 0]} />
               </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </Card>
-        <Card title="Files by language">
-          <div style={{ height: 260 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie isAnimationActive={false} data={languageData} dataKey="files" nameKey="name" innerRadius={55} outerRadius={90} paddingAngle={2}>
-                  {languageData.map((_, i) => (
-                    <Cell key={i} fill={chartColors[i % chartColors.length]} />
-                  ))}
-                </Pie>
-                <Tooltip {...chartTooltip} />
-                <Legend iconType="circle" wrapperStyle={{ fontSize: 12 }} />
-              </PieChart>
             </ResponsiveContainer>
           </div>
         </Card>
@@ -78,16 +112,33 @@ export default function Quality({ data }) {
         </Card>
       </div>
 
-      <div className="grid grid-2">
-        <Card title="Longest functions">
-          <DataTable columns={functionColumns} rows={fn.longest} empty="No functions analyzed." />
-        </Card>
-        <Card title="Most complex functions">
-          <DataTable columns={functionColumns} rows={fn.mostComplex} empty="No functions analyzed." />
-        </Card>
-      </div>
+      <Card
+        title="Longest functions"
+        collapsible
+        defaultOpen={false}
+        subtitle="Click to expand"
+        info={{ what: "The functions with the most lines of code.", good: "Over 50 lines usually means the function does several jobs and should be split." }}
+      >
+        <DataTable columns={functionColumns} rows={fn.longest} empty="No functions analyzed." />
+      </Card>
 
-      <Card title="Most deeply nested functions" subtitle="Nesting depth counts nested if/for/while/switch/try blocks inside the function.">
+      <Card
+        title="Most complex functions"
+        collapsible
+        defaultOpen={false}
+        subtitle="Click to expand"
+        info={{ what: "Functions with the most independent paths (cyclomatic complexity): every if, loop, case and boolean operator adds a path.", good: "Above 10 is hard to test fully; above 20 is a refactoring candidate." }}
+      >
+        <DataTable columns={functionColumns} rows={fn.mostComplex} empty="No functions analyzed." />
+      </Card>
+
+      <Card
+        title="Most deeply nested functions"
+        collapsible
+        defaultOpen={false}
+        subtitle="Nesting depth counts nested if/for/while/switch/try blocks inside the function."
+        info={{ what: "How many control-flow blocks sit inside one another within a function.", good: "3 or less is easy to read; 5 or more is hard to follow." }}
+      >
         <DataTable columns={functionColumns} rows={fn.deepest.filter((f) => f.nesting > 0)} empty="No nested control flow found." />
       </Card>
 
@@ -95,6 +146,9 @@ export default function Quality({ data }) {
         title="Code duplication"
         subtitle={`Repeated blocks of ${duplication.windowSize}+ consecutive normalized lines across source files`}
         action={<Badge tone={dupTone}>{duplication.duplicationPercent}% duplicated</Badge>}
+        collapsible
+        defaultOpen={false}
+        info={{ what: "Share of code lines that belong to a block repeated elsewhere in the project. Imports and trivial lines are ignored.", good: "Under 5% is good; above 10% suggests copy-pasted logic that should be shared." }}
       >
         <div className="grid grid-2">
           <div>
@@ -111,24 +165,24 @@ export default function Quality({ data }) {
               { key: "duplicatedLines", label: "Lines", num: true },
               { key: "percent", label: "Share", num: true, render: (r) => `${r.percent}%` },
             ]}
-            rows={duplication.topFiles.slice(0, 6)}
+            rows={duplication.topFiles}
             empty="No duplicated blocks found."
           />
         </div>
       </Card>
 
       <div className="grid grid-2">
-        <Card title="Largest files">
+        <Card title="Largest files" collapsible defaultOpen={false} subtitle="Click to expand">
           <DataTable
             columns={[
               { key: "path", label: "File", path: true },
               { key: "language", label: "Language" },
-              { key: "totalLines", label: "Lines", num: true, render: (r) => fmt(r.totalLines) },
+              { key: "codeLines", label: "Code lines", num: true, render: (r) => fmt(r.codeLines) },
             ]}
             rows={largestFiles}
           />
         </Card>
-        <Card title="Most complex files" subtitle="Total cyclomatic complexity per file (source only)">
+        <Card title="Most complex files" collapsible defaultOpen={false} subtitle="Total cyclomatic complexity per file (source only)">
           <DataTable
             columns={[
               { key: "path", label: "File", path: true },

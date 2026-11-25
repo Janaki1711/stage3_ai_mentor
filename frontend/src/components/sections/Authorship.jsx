@@ -102,12 +102,21 @@ export default function Authorship({ data }) {
         </Card>
       </div>
 
-      <Card title="Per-author contribution" subtitle="Line counts exclude lock files and generated or vendored folders.">
+      <Card
+        title="Per-author contribution"
+        subtitle="Code share counts only source files, so editing a README or config does not read as an equal share of the work."
+        info={{
+          what: "Commit share is each person's portion of commits. Code share is their portion of the lines added to source code files, and 'code work' is how much of that person's own edits were source code rather than documentation, config or styling.",
+          good: "In a team project, similar code shares mean the work was shared. A member with a fair commit share but a tiny code share mostly edited text.",
+        }}
+      >
         <DataTable
           columns={[
             { key: "name", label: "Author" },
             { key: "commits", label: "Commits", num: true },
-            { key: "commitShare", label: "Share", num: true, render: (r) => `${r.commitShare}%` },
+            { key: "commitShare", label: "Commit share", num: true, render: (r) => `${r.commitShare}%` },
+            { key: "codeShare", label: "Code share", num: true, render: (r) => `${r.codeShare ?? 0}%` },
+            { key: "codeWorkPercent", label: "Code work", num: true, render: (r) => `${r.codeWorkPercent ?? 0}%` },
             { key: "insertions", label: "Lines +", num: true, render: (r) => fmt(r.insertions) },
             { key: "deletions", label: "Lines -", num: true, render: (r) => fmt(r.deletions) },
             { key: "filesTouched", label: "Files", num: true },
@@ -119,6 +128,8 @@ export default function Authorship({ data }) {
       </Card>
 
       <Card
+        collapsible
+        defaultOpen={false}
         title="Repository hygiene"
         subtitle="Files that are tracked in git but should normally be ignored."
         action={<Badge tone={a.artifactFileCount ? (a.artifactFileCount > 50 ? "danger" : "warning") : "success"}>{a.artifactFileCount} tracked artifact{a.artifactFileCount === 1 ? "" : "s"}</Badge>}

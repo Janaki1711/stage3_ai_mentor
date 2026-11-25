@@ -49,7 +49,7 @@ export default function Architecture({ data }) {
             {completeness.checks.map((c) => (
               <li key={c.key}>
                 <span>{c.label}</span>
-                {c.na ? <Badge>not applicable</Badge> : <Badge tone={c.ok ? "success" : "warning"}>{c.ok ? "present" : "missing"}</Badge>}
+                {c.na ? <span title={c.note || "Does not apply to this project"}><Badge>not applicable</Badge></span> : <Badge tone={c.ok ? "success" : "warning"}>{c.ok ? "present" : "missing"}</Badge>}
               </li>
             ))}
           </ul>

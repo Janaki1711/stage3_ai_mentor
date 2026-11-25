@@ -40,17 +40,18 @@ export function Provenance({ data }) {
 }
 
 // ---------------------------------------------------------------------------
-// Software Heritage archive lookup
+// Public archive lookup: exact matches (Software Heritage) and edited copies
 // ---------------------------------------------------------------------------
 export function ArchiveMatch({ data }) {
   const a = data.archive;
   if (!a) return null;
+  const near = a.nearMatch || { attempted: false };
 
   return (
     <Section
       id="sec-archive"
       title="Public archive lookup"
-      description="Each source file's exact content is checked against Software Heritage, a public archive of over 250 million repositories."
+      description="Each source file is checked against Software Heritage, a public archive of over 250 million repositories. Files with no exact match are then searched on GitHub in case the code was edited."
     >
       {!a.available ? (
         <Card>
@@ -60,12 +61,27 @@ export function ArchiveMatch({ data }) {
         <>
           <div className="grid grid-4">
             <Kpi label="Files checked" value={fmt(a.checked)} hint={`${fmt(a.skipped)} too small to check`} />
-            <Kpi label="Found in archive" value={fmt(a.matched)} tone={a.matched ? (a.matchedLinePercent >= 30 ? "danger" : "warning") : "success"} />
+            <Kpi label="Found in archive" value={fmt(a.matched)} hint="exact copies" tone={a.matched ? (a.matchedLinePercent >= 30 ? "danger" : "warning") : "success"} />
+            <Kpi
+              label="Possible sources of edited code"
+              value={near.attempted ? fmt((near.candidates || []).length) : "n/a"}
+              hint={near.attempted ? `${near.filesSearched} file(s), ${near.queries} searches` : "search not run"}
+              tone={near.candidates && near.candidates.length ? "warning" : near.attempted ? "success" : undefined}
+              info={{
+                what: "Repositories on GitHub that contain several of the same distinctive lines as this submission's files, even though no file matches exactly. This is how copied code that was lightly edited is found.",
+                good: "Zero is expected for original work. A repository sharing 2 or more distinctive lines is a lead worth comparing by hand.",
+              }}
+            />
             <Kpi label="Share of checked code" value={`${a.matchedLinePercent || 0}%`} hint={`${fmt(a.matchedLines || 0)} of ${fmt(a.checkedLines || 0)} lines`} />
-            <Kpi label="Minimum file size" value={`${a.minCodeLines} lines`} hint="smaller files are skipped" />
           </div>
 
-          <Card title="Files that already exist publicly" subtitle="An exact byte-for-byte match of the file content somewhere in the archive.">
+          <Card
+            title="Exact copies found in the archive"
+            subtitle="An exact byte-for-byte match of the file content somewhere in the archive."
+            collapsible
+            defaultOpen={a.matched > 0}
+            badge={<Badge tone={a.matched ? "warning" : "success"}>{a.matched} found</Badge>}
+          >
             <DataTable
               columns={[
                 { key: "path", label: "File", path: true },
@@ -74,11 +90,41 @@ export function ArchiveMatch({ data }) {
                 { key: "archiveUrl", label: "Evidence", render: (m) => <a href={m.archiveUrl} target="_blank" rel="noreferrer">Open in archive</a> },
               ]}
               rows={a.matches}
-              empty="No file in this submission matches anything in the public archive."
+              empty="No file in this submission is an exact copy of anything in the public archive."
             />
             <p className="footnote">
-              A match means these exact bytes are published somewhere public. It is strong evidence to follow up, not proof on its own:
-              widely-shared boilerplate and the student's own previously published work will also match. Open the archive link to see the origin and dates.
+              An exact match needs the file to be identical to the last character. Adding a space, a comment or renaming one variable changes it completely, so a clean result
+              here does not rule out an edited copy; the search below covers that case.
+            </p>
+          </Card>
+
+          <Card
+            title="Edited copies: repositories sharing distinctive lines"
+            subtitle="Long, unusual lines from files with no exact match were searched on GitHub as exact phrases."
+            collapsible
+            defaultOpen={Boolean(near.candidates && near.candidates.length)}
+            badge={near.attempted ? <Badge tone={near.candidates && near.candidates.length ? "warning" : "success"}>{(near.candidates || []).length} found</Badge> : <Badge>not run</Badge>}
+          >
+            {!near.attempted ? (
+              <div className="notice notice-info">{near.reason || "Near-match search was not run."}</div>
+            ) : (
+              <>
+                {near.reason && <div className="notice notice-warning">{near.reason} Results below are partial.</div>}
+                <DataTable
+                  columns={[
+                    { key: "repo", label: "Repository", render: (c) => <a href={c.url} target="_blank" rel="noreferrer">{c.repo}</a> },
+                    { key: "matchedLines", label: "Shared lines", num: true },
+                    { key: "matchedFiles", label: "In your files", path: true, render: (c) => c.matchedFiles.join(", ") },
+                    { key: "example", label: "Example", render: (c) => <a href={c.example} target="_blank" rel="noreferrer">View file</a> },
+                  ]}
+                  rows={near.candidates}
+                  empty="No other repository shares distinctive lines with this submission."
+                />
+              </>
+            )}
+            <p className="footnote">
+              Common libraries, widely copied snippets and the student's own earlier public work will also appear. Open the example file and compare it with the submission
+              before drawing a conclusion. GitHub limits code search to 10 requests a minute, so only the largest unmatched files are searched.
             </p>
           </Card>
         </>
@@ -211,8 +257,10 @@ export function Granularity({ data }) {
 }
 
 // ---------------------------------------------------------------------------
-// Viva / oral defence sheet
+// Viva sheet: design questions per function, and a multiple-choice set
 // ---------------------------------------------------------------------------
+const KIND_LABEL = { design: "Design", intent: "Intent", robustness: "Failure", tradeoff: "Trade-off" };
+
 export function Viva({ data }) {
   const v = data.viva;
   if (!v) return null;
@@ -221,7 +269,7 @@ export function Viva({ data }) {
     <Section
       id="sec-viva"
       title="Oral defence sheet"
-      description="Questions drawn from the hardest functions in this submission, with the git blame author beside each one. A student who wrote the code can answer; one who did not, cannot."
+      description="Questions about how the program is put together, drawn from the code's own structure: what calls what, what each function claims to do, how it fails, and where it would be split. Each function shows its git blame author."
     >
       {!v.available ? (
         <Card>
@@ -230,14 +278,14 @@ export function Viva({ data }) {
       ) : (
         <>
           <div className="grid grid-4">
-            <Kpi label="Functions selected" value={fmt(v.items.length)} hint="most complex in the project" />
-            <Kpi label="Questions prepared" value={fmt(v.totalQuestions)} />
-            <Kpi label="Students to question" value={fmt(v.defendants.length)} />
+            <Kpi label="Functions selected" value={fmt(v.items.length)} hint="chosen by size, branching and how connected they are" />
+            <Kpi label="Open questions" value={fmt(v.totalQuestions)} />
+            <Kpi label="Multiple-choice" value={fmt(v.totalMcqs || 0)} hint="with an answer key" />
             <Kpi label="Primary defendant" value={v.defendants.length ? v.defendants[0].name : "n/a"} hint={v.defendants.length ? `wrote ${v.defendants[0].functions} of these functions` : undefined} />
           </div>
 
           {v.defendants.length > 0 && (
-            <Card title="Who should answer for which code" subtitle="From git blame across the selected functions.">
+            <Card title="Who should answer for which code" subtitle="From git blame across the selected functions." collapsible defaultOpen={false}>
               <DataTable
                 columns={[
                   { key: "name", label: "Student" },
@@ -248,12 +296,48 @@ export function Viva({ data }) {
             </Card>
           )}
 
+          <Card
+            title="Multiple-choice questions"
+            subtitle="Generated from the call structure and error handling. The key is worked out from the code, so it can be marked without reading the program."
+            collapsible
+            defaultOpen={false}
+            badge={<Badge tone="info">{v.totalMcqs || 0}</Badge>}
+            info={{
+              what: "Each question has one correct option that the analyzer verified against the code, for example which function calls another, or whether a function handles a failing call. The other options are real function names from the same project.",
+              good: "Give the student the question without the answer line. A student who wrote the code can answer quickly; one who did not tends to guess.",
+            }}
+          >
+            {(v.mcqs || []).length === 0 ? (
+              <div className="table-empty">Not enough connected functions to build multiple-choice questions.</div>
+            ) : (
+              v.mcqs.map((m, i) => (
+                <div key={i} className="mcq">
+                  <div className="mcq-stem">
+                    <span className="kind-tag">{m.topic}</span>
+                    {i + 1}. {m.question}
+                  </div>
+                  {m.options.map((o) => (
+                    <div key={o.letter} className="mcq-option">
+                      <span className="letter">{o.letter}</span>
+                      <span>{o.text}</span>
+                    </div>
+                  ))}
+                  <div className="mcq-answer">
+                    <strong>Answer: {m.answer}</strong> — {m.explanation} <span className="mono">{m.about}</span>
+                  </div>
+                </div>
+              ))
+            )}
+          </Card>
+
           {v.items.map((item) => (
             <Card
               key={`${item.file}:${item.line}`}
               title={item.function}
-              subtitle={`${item.file}:${item.line} — ${item.length} lines, complexity ${item.complexity}, nesting ${item.nesting}, ${item.params} parameter(s)`}
-              action={item.blame ? <Badge tone="info">{item.blame.primaryAuthor} ({item.blame.authorShare}%)</Badge> : <Badge>author unknown</Badge>}
+              subtitle={`${item.file}:${item.line} — ${item.length} lines, complexity ${item.complexity}${item.calledBy.length ? `, called by ${item.calledBy.length}` : ""}${item.callsInternal.length ? `, calls ${item.callsInternal.length}` : ""}`}
+              collapsible
+              defaultOpen={false}
+              badge={item.blame ? <Badge tone="info">{item.blame.primaryAuthor} ({item.blame.authorShare}%)</Badge> : <Badge>author unknown</Badge>}
             >
               {item.blame && (
                 <p className="footnote" style={{ marginTop: 0, marginBottom: 12 }}>
@@ -264,7 +348,10 @@ export function Viva({ data }) {
               <ol className="viva-list">
                 {item.questions.map((q, i) => (
                   <li key={i}>
-                    <div className="viva-question">{q.question}</div>
+                    <div className="viva-question">
+                      <span className="kind-tag">{KIND_LABEL[q.kind] || q.kind}</span>
+                      {q.question}
+                    </div>
                     <div className="viva-expected"><strong>Looking for:</strong> {q.expected}</div>
                   </li>
                 ))}

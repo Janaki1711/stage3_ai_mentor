@@ -77,16 +77,46 @@ export function Hygiene({ data }) {
         </Card>
       </div>
 
-      <Card title="Potentially unused code" subtitle="Exports (JS/TS) and top-level functions (Python) that no other file references. Public library APIs may appear here as false positives.">
+      <Card
+        title="Potentially unused functions and exports"
+        subtitle="Functions that nothing else in the project references, and JS/TS exports no other file imports. Framework entry points and callbacks can appear here as false positives."
+        collapsible
+        defaultOpen={false}
+        badge={<Badge tone={deadCode.unusedCount ? "warning" : "success"}>{deadCode.unusedCount}</Badge>}
+        info={{ what: "A function counts as unused when its name never appears anywhere else in the project, including in tests. Names a framework calls by convention (main, setup, handlers) and decorated functions are skipped.", good: "A handful is normal. Many unused functions alongside unused imports suggest a template was copied wholesale." }}
+      >
         <DataTable
           columns={[
             { key: "name", label: "Name", render: (r) => <span className="mono">{r.name}</span> },
             { key: "kind", label: "Kind", render: (r) => <Badge>{r.kind}</Badge> },
+            { key: "language", label: "Language" },
             { key: "file", label: "Location", path: true, render: (r) => `${r.file}:${r.line}` },
           ]}
           rows={deadCode.items}
-          empty="No unused exports or functions detected."
+          empty="No unused functions or exports detected."
         />
+      </Card>
+
+      <Card
+        title="Unused imports"
+        subtitle="Modules or names that are imported but never used in that file."
+        collapsible
+        defaultOpen={false}
+        badge={<Badge tone={deadCode.unusedImportCount >= 8 ? "warning" : deadCode.unusedImportCount ? "info" : "success"}>{deadCode.unusedImportCount}</Badge>}
+        info={{ what: "Imports whose name is never referenced again in the same file. Re-export modules such as __init__.py and index.js are skipped.", good: "A few are common. Dozens across many files usually come with pasted code." }}
+      >
+        <DataTable
+          columns={[
+            { key: "name", label: "Imported name", render: (r) => <span className="mono">{r.name}</span> },
+            { key: "source", label: "From", render: (r) => <span className="mono">{r.source}</span> },
+            { key: "file", label: "Location", path: true, render: (r) => `${r.file}:${r.line}` },
+          ]}
+          rows={deadCode.unusedImports}
+          empty="Every import is used."
+        />
+        {deadCode.unusedImportCount > deadCode.unusedImports.length && (
+          <p className="footnote">Showing {deadCode.unusedImports.length} of {deadCode.unusedImportCount} unused imports across {deadCode.unusedImportFiles} files.</p>
+        )}
       </Card>
     </Section>
   );

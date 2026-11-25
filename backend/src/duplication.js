@@ -34,6 +34,28 @@ function normalizeCodeLines(lines) {
 // comparison can skip boilerplate files later.
 const SAMPLE_MASK = 3;
 
+// Words that carry the structure of code. Every other identifier is replaced
+// by "v", so renaming variables or functions does not change the fingerprint.
+const KEYWORDS = new Set(`if else elif for while do switch case break continue return def function class struct interface enum
+try catch except finally raise throw new delete import from as with in not and or is lambda yield await async const let var
+public private protected static final void int long float double char bool boolean string str list dict set tuple self this
+true false null none nil undefined print range len len begin end then fn func go defer chan map select package namespace using
+template typename auto extends implements super override virtual abstract`.split(/\s+/));
+
+// Structure-only form of a line: identifiers -> v, numbers -> n, strings -> s.
+function structuralForm(text) {
+  const tokens = text.match(/""|[A-Za-z_$][\w$]*|\d[\w.]*|[^\s\w]/g);
+  if (!tokens) return null;
+  const out = tokens.map((t) => {
+    if (t === '""') return "s";
+    if (/^\d/.test(t)) return "n";
+    if (/^[A-Za-z_$]/.test(t)) return KEYWORDS.has(t.toLowerCase()) ? t.toLowerCase() : "v";
+    return t;
+  });
+  // Lines this short are too generic to fingerprint without false matches.
+  return out.length >= 5 ? out.join(" ") : null;
+}
+
 class DuplicationDetector {
   constructor() {
     this.seen = new Map();
@@ -45,13 +67,20 @@ class DuplicationDetector {
     const idx = this.files.length;
     const rec = { path, total: lines.length, dup: new Set() };
     this.files.push(rec);
-    const sampled = [];
+    const exact = [];
+    const structural = [];
+
+    const shapes = lines.map((l) => structuralForm(l.text)).filter(Boolean);
+    for (let s = 0; s + WINDOW <= shapes.length; s++) {
+      const key = cyrb53(shapes.slice(s, s + WINDOW).join("\n"));
+      if (key % SAMPLE_MASK === 0 && structural.length < 400) structural.push(key);
+    }
 
     for (let s = 0; s + WINDOW <= lines.length; s++) {
       let joined = "";
       for (let k = 0; k < WINDOW; k++) joined += lines[s + k].text + "\n";
       const key = cyrb53(joined);
-      if (key % SAMPLE_MASK === 0 && sampled.length < 400) sampled.push(key);
+      if (key % SAMPLE_MASK === 0 && exact.length < 400) exact.push(key);
       const prev = this.seen.get(key);
       if (prev === undefined) {
         this.seen.set(key, { file: idx, pos: s, marked: false });
@@ -65,7 +94,7 @@ class DuplicationDetector {
         for (let k = 0; k < WINDOW; k++) other.dup.add(prev.pos + k);
       }
     }
-    if (sampled.length) this.fingerprints.set(path, sampled);
+    if (exact.length || structural.length) this.fingerprints.set(path, { exact, structural });
   }
 
   result() {

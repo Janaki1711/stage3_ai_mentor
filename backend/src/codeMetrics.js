@@ -423,6 +423,77 @@ function computeDepth(lines, language) {
   return depth;
 }
 
+const CALL_KEYWORDS = new Set([
+  "if", "for", "while", "switch", "catch", "return", "function", "typeof", "sizeof", "new", "await", "print", "super", "elif",
+  "with", "assert", "del", "lambda", "yield", "not", "and", "or", "in", "is", "do", "else", "try", "foreach", "using", "lock",
+  "len", "range", "str", "int", "float", "list", "dict", "set", "tuple", "bool", "isinstance", "type", "map", "filter", "zip",
+  "enumerate", "sorted", "min", "max", "sum", "abs", "round", "open", "repr", "hasattr", "getattr", "setattr", "require",
+  "console", "log", "push", "pop", "append", "get", "join", "split", "format", "toString", "parseInt", "String", "Number",
+  "Array", "Object", "JSON", "Math", "Promise", "printf", "scanf", "cout", "cin", "malloc", "free", "strlen", "make",
+]);
+
+// Names a function calls, used to build the call graph for viva questions and
+// for spotting functions nobody calls.
+function collectCalls(lines, start, end, ownName) {
+  const names = new Set();
+  const re = /\b([A-Za-z_$][\w$]*)\s*\(/g;
+  for (let i = start + 1; i <= end && i < lines.length; i++) {
+    if (lines[i].kind !== "code") continue;
+    let m;
+    re.lastIndex = 0;
+    while ((m = re.exec(lines[i].code))) {
+      const name = m[1];
+      if (name === ownName || CALL_KEYWORDS.has(name) || name.length < 2) continue;
+      names.add(name);
+      if (names.size >= 40) return [...names];
+    }
+  }
+  return [...names];
+}
+
+// First sentence of the docstring or doc comment, which states what the
+// function is for in the author's own words.
+function docSummary(lines, start, language) {
+  const parts = [];
+  if (language === "Python") {
+    for (let i = start + 1; i < Math.min(lines.length, start + 12); i++) {
+      if (lines[i].kind === "blank" && !parts.length) continue;
+      if (lines[i].kind !== "comment") break;
+      parts.push(lines[i].comment);
+    }
+  }
+  if (!parts.length) {
+    const above = [];
+    for (let i = start - 1; i >= Math.max(0, start - 12); i--) {
+      const l = lines[i];
+      if (l.kind === "comment") above.unshift(l.comment);
+      else if (l.kind === "code" && /^\s*@/.test(l.code)) continue;
+      else break;
+    }
+    parts.push(...above);
+  }
+  const text = parts
+    .join(" ")
+    .replace(/"""|'''|\/\*\*?|\*\/|^\s*\*|\/\/+|#+/gm, " ")
+    .replace(/@\w+[^.]*$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (text.length < 12 || !/[a-z]{3}/i.test(text)) return null;
+  const sentence = text.split(/(?<=[.!?])\s/)[0];
+  return sentence.length > 160 ? `${sentence.slice(0, 157)}...` : sentence;
+}
+
+function bodyTraits(lines, start, end) {
+  let body = "";
+  for (let i = start; i <= end && i < lines.length; i++) if (lines[i].kind === "code") body += lines[i].code + "\n";
+  return {
+    handlesErrors: /\b(try|catch|except|rescue|recover)\b/.test(body),
+    raises: /\b(raise|throw|panic)\b/.test(body),
+    io: /\b(open|subprocess|Popen|os\.system|fetch|axios|requests|urlopen|socket|readFile|writeFile|fopen|ifstream|ofstream|exec|spawn|query|execute|cursor)\b/.test(body),
+    returns: (body.match(/\breturn\b/g) || []).length,
+  };
+}
+
 // Attribute decisions/nesting to the innermost enclosing function and compute
 // per-function metrics.
 function computeFunctionMetrics(lines, language) {
@@ -458,11 +529,15 @@ function computeFunctionMetrics(lines, language) {
     functions: functions.map((f) => ({
       name: f.name,
       line: f.start + 1,
+      endLine: f.end + 1,
       length: f.end - f.start + 1,
       complexity: 1 + f.decisions,
       nesting: Math.max(0, f.maxDepth - depth[f.start]),
       params: countParams(lines, f.start, language),
       iife: f.iife,
+      calls: collectCalls(lines, f.start, f.end, f.name),
+      summary: docSummary(lines, f.start, language),
+      traits: bodyTraits(lines, f.start, f.end),
     })),
     fileDecisions,
     deepestNesting: deepest,

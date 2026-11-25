@@ -3,35 +3,33 @@ const path = require("path");
 
 const { preprocess, computeFunctionMetrics, analyzeNaming } = require("./codeMetrics");
 const { DuplicationDetector, normalizeCodeLines } = require("./duplication");
-const { isTestFile, extractTodos, collectExports, findUnusedExports, findUnusedImports, countTestEvidence } = require("./hygiene");
+const {
+  isTestFile, extractTodos, collectExports, findUnusedExports, findUnusedImports, findUnusedFunctions, countTestEvidence,
+} = require("./hygiene");
 const { scanSecrets, scanFilename } = require("./secrets");
 const { scanPatterns, checkStructure, summarizeFindings } = require("./patterns");
 const { extractImports } = require("./architecture");
+const {
+  detectLanguage, isDocumentationPath, isVendoredPath, isGeneratedPath, repoContext, notebookSource, linguistBreakdown,
+  parseLinguistAttributes, attributeOverrides, ANALYZABLE, SCRIPT_LANGUAGES,
+} = require("./languages");
 
-const LANGUAGE_MAP = {
-  ".js": "JavaScript", ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
-  ".ts": "TypeScript", ".tsx": "TypeScript",
-  ".py": "Python", ".java": "Java",
-  ".c": "C", ".h": "C",
-  ".cpp": "C++", ".hpp": "C++", ".cc": "C++",
-  ".cs": "C#", ".go": "Go", ".rb": "Ruby", ".php": "PHP", ".swift": "Swift", ".kt": "Kotlin", ".rs": "Rust",
-  ".html": "HTML", ".css": "CSS", ".scss": "SCSS", ".json": "JSON", ".md": "Markdown",
-  ".sql": "SQL", ".sh": "Shell", ".yml": "YAML", ".yaml": "YAML",
-};
-
-const CODE_LANGUAGES = new Set(["JavaScript", "TypeScript", "Python", "Java", "C", "C++", "C#", "Go", "Ruby", "PHP", "Swift", "Kotlin", "Rust"]);
-const EXPORT_LANGUAGES = new Set(["JavaScript", "TypeScript", "Python"]);
+// Export-based unused-code detection only makes sense where modules declare
+// exports explicitly; every other language uses "never referenced anywhere".
+const EXPORT_LANGUAGES = new Set(["JavaScript", "TypeScript"]);
 
 const IGNORED_DIRS = new Set([
   ".git", "node_modules", "dist", "build", ".next", "vendor", "venv", ".venv", "__pycache__",
-  "coverage", ".cache", "target", "out", ".idea", ".vscode", "bower_components",
+  "coverage", ".cache", "target", "out", ".idea", ".vscode", "bower_components", ".ipynb_checkpoints",
 ]);
 
 const BINARY_EXT = new Set([
   ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".bmp", ".pdf", ".zip", ".gz", ".tar", ".tgz", ".7z", ".jar",
   ".class", ".exe", ".dll", ".so", ".dylib", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp3", ".mp4", ".mov",
-  ".avi", ".wav", ".psd", ".bin", ".pyc", ".o", ".a", ".wasm", ".sqlite", ".db",
+  ".avi", ".wav", ".psd", ".bin", ".pyc", ".o", ".a", ".wasm", ".sqlite", ".db", ".pkl", ".h5", ".pt", ".onnx", ".npy",
 ]);
+
+const MANIFEST_FILE = /^(?:package\.json|package-lock\.json|requirements[\w.-]*\.txt|pyproject\.toml|setup\.py|setup\.cfg|Pipfile|environment\.ya?ml)$/i;
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SECRET_SCAN_BYTES = 1024 * 1024;
@@ -44,6 +42,8 @@ const GOD_FILE_LINES = 500;
 // Only treat a project as needing a committed .env example when it actually
 // loads a .env file, not merely when it reads process.env.NODE_ENV.
 const ENV_USAGE = /\bdotenv\b|load_dotenv|\.env\b.*(?:config|load)|require\(["']dotenv/i;
+
+const CATEGORIES = ["source", "tests", "markup", "scripts", "docs", "data", "vendored", "generated"];
 
 const r1 = (n) => Math.round(n * 10) / 10;
 const r2 = (n) => Math.round(n * 100) / 100;
@@ -98,19 +98,50 @@ function readEntryFiles(rootDir, allRel) {
   return entries;
 }
 
+// Decides what a file is for: the student's program, its tests, supporting
+// markup, build scripts, or material that is not student code at all.
+function categorize({ lang, documentation, vendored, generated, isTest, docsAreSource }) {
+  if (generated) return "generated";
+  if (vendored) return "vendored";
+  if (lang.type === "prose") return "docs";
+  if (lang.type === "data") return "data";
+  if (documentation && !(docsAreSource && lang.type === "programming")) return "docs";
+  if (lang.type === "markup") return isTest ? "tests" : "markup";
+  if (SCRIPT_LANGUAGES.has(lang.name)) return "scripts";
+  return isTest ? "tests" : "source";
+}
+
 function analyzeRepository(rootDir) {
   const allAbs = walkDirectory(rootDir);
   const truncated = allAbs.length > MAX_FILES;
   const files = truncated ? allAbs.slice(0, MAX_FILES) : allAbs;
   const allRel = files.map((f) => path.relative(rootDir, f).replace(/\\/g, "/"));
 
+  let attrRules = [];
+  try {
+    attrRules = parseLinguistAttributes(fs.readFileSync(path.join(rootDir, ".gitattributes"), "utf8"));
+  } catch {
+    // no .gitattributes
+  }
+  const langContext = repoContext(allRel);
+
+  // When every program file lives under docs/ or examples/ (a tutorial repo, or
+  // a student who put their app in demo/), those files are the source after all.
+  const isProgramExt = (p) => /\.(py|ipynb|js|jsx|ts|tsx|java|c|cc|cpp|cxx|h|hpp|cs|go|rb|php|swift|kt|rs)$/i.test(p);
+  const docsAreSource = !allRel.some((p) => isProgramExt(p) && !isDocumentationPath(p) && !isVendoredPath(p)) &&
+    allRel.some((p) => isProgramExt(p) && isDocumentationPath(p));
+
   const languageStats = {};
   const fileReports = [];
+  const linguistRecords = [];
+  const composition = Object.fromEntries(CATEGORIES.map((c) => [c, { files: 0, lines: 0, bytes: 0 }]));
   const fnStats = [];
+  const functionDefs = [];
   const todoItems = [];
   const secretFindings = [];
   const exportsList = [];
   const exportSources = [];
+  const referenceFiles = [];
   const namingByLang = {};
   const shortNameCounts = {};
   const dup = new DuplicationDetector();
@@ -119,6 +150,7 @@ function analyzeRepository(rootDir) {
   const patternFindings = [];
   const structuralIssues = [];
   const importsByFile = new Map();
+  const declarations = new Map();
   const sourceFilePaths = [];
   const godFiles = [];
   const unusedImports = [];
@@ -148,14 +180,13 @@ function analyzeRepository(rootDir) {
     totalBytes += stat.size;
 
     const base = path.basename(rel);
-    if (/^(?:package\.json|package-lock\.json|requirements\.txt)$/.test(base)) manifestPaths.push(rel);
+    if (MANIFEST_FILE.test(base) || /(^|\/)requirements\/[\w.-]+\.txt$/i.test(rel)) manifestPaths.push(rel);
 
     const isTest = isTestFile(rel);
     const sensitive = scanFilename(rel, isTest);
     if (sensitive) secretFindings.push(sensitive);
 
     const ext = path.extname(abs).toLowerCase();
-    const language = LANGUAGE_MAP[ext] || null;
     if (BINARY_EXT.has(ext) || stat.size > MAX_FILE_BYTES) {
       skippedFiles++;
       continue;
@@ -173,19 +204,41 @@ function analyzeRepository(rootDir) {
       continue;
     }
     const text = buffer.toString("utf8");
-
     if (stat.size <= MAX_SECRET_SCAN_BYTES) secretFindings.push(...scanSecrets(rel, text, isTest));
 
-    if (!language) {
+    const attrs = attributeOverrides(attrRules, rel);
+    let lang = detectLanguage(rel, text.slice(0, 6000), langContext);
+    if (!lang || attrs.detectable === false) {
       skippedFiles++;
       continue;
     }
     analyzedFiles++;
 
+    const documentation = attrs.documentation ?? isDocumentationPath(rel);
+    const vendored = attrs.vendored ?? isVendoredPath(rel, text);
+    const generated = attrs.generated ?? isGeneratedPath(rel);
+    const category = categorize({ lang, documentation, vendored, generated, isTest, docsAreSource });
+    linguistRecords.push({ lang, vendored, documentation, generated, sizeBytes: stat.size });
+
+    // Notebooks are analyzed through their code cells.
+    let analysisText = text;
+    let analysisLanguage = lang.name;
+    let virtual = false;
+    if (lang.name === "Jupyter Notebook") {
+      const nb = notebookSource(text);
+      if (nb && nb.language) {
+        analysisText = nb.code;
+        analysisLanguage = nb.language;
+        virtual = true;
+      } else analysisLanguage = null;
+    }
+
+    const deep = ANALYZABLE.has(lang.name) && analysisLanguage && (category === "source" || category === "tests");
+
     let report;
-    if (CODE_LANGUAGES.has(language)) {
-      const rawLines = text.split(/\r\n|\r|\n/);
-      const lines = preprocess(text, language);
+    if (deep) {
+      const rawLines = analysisText.split(/\r\n|\r|\n/);
+      const lines = preprocess(analysisText, analysisLanguage);
       let blank = 0;
       let comment = 0;
       let code = 0;
@@ -195,7 +248,7 @@ function analyzeRepository(rootDir) {
         else code++;
       }
 
-      const fm = computeFunctionMetrics(lines, language);
+      const fm = computeFunctionMetrics(lines, analysisLanguage);
       const functionCount = fm.functions.length;
       const complexity = fm.fileDecisions + Math.max(functionCount, 1);
 
@@ -211,39 +264,52 @@ function analyzeRepository(rootDir) {
         testing.sourceLines += code;
         for (const f of fm.functions) {
           if (f.iife) continue;
-          fnStats.push({ file: rel, name: f.name, line: f.line, length: f.length, complexity: f.complexity, nesting: f.nesting, params: f.params });
+          fnStats.push({
+            file: rel, language: analysisLanguage, virtual, name: f.name, line: f.line, endLine: f.endLine, length: f.length,
+            complexity: f.complexity, nesting: f.nesting, params: f.params, calls: f.calls, summary: f.summary, traits: f.traits,
+          });
           if (f.params > MANY_PARAMS) longParamCount++;
+          const prev = rawLines[f.line - 2] || "";
+          functionDefs.push({
+            file: rel, name: f.name, line: f.line, language: analysisLanguage,
+            annotated: /^\s*@/.test(prev),
+            override: /\b(override|virtual|abstract)\b/.test(rawLines[f.line - 1] || ""),
+          });
         }
         if (code > GOD_FILE_LINES) godFiles.push({ path: rel, codeLines: code, functions: functionCount });
       }
 
-      const pat = scanPatterns(rel, rawLines, lines, language, isTest);
+      const pat = scanPatterns(rel, rawLines, lines, analysisLanguage, isTest);
       patternFindings.push(...pat.findings);
       magicNumbers += pat.magicNumbers;
-      const structural = checkStructure(rel, lines, language);
+      const structural = checkStructure(rel, lines, analysisLanguage);
       if (structural) structuralIssues.push(structural);
-      if (!envUsage && ENV_USAGE.test(text)) envUsage = true;
-      importsByFile.set(rel, extractImports(rawLines, lines, language));
-      sourceFilePaths.push(rel);
-      unusedImports.push(...findUnusedImports(rel, rawLines, lines, language));
-      archiveCandidates.push({ path: rel, abs, codeLines: code, isTest, language });
+      if (!envUsage && ENV_USAGE.test(analysisText)) envUsage = true;
 
-      const naming = analyzeNaming(lines, language);
-      const nb = (namingByLang[language] ||= { camel: 0, snake: 0, pascal: 0, constant: 0, neutral: 0, short: 0, total: 0 });
+      importsByFile.set(rel, { language: analysisLanguage, specs: extractImports(rawLines, lines, analysisLanguage) });
+      const decl = analysisText.match(/^\s*(?:package|namespace)\s+([\w.]+)/m);
+      if (decl) declarations.set(rel, decl[1]);
+      sourceFilePaths.push(rel);
+      referenceFiles.push({ path: rel, abs, text: analysisText });
+      unusedImports.push(...findUnusedImports(rel, rawLines, lines, analysisLanguage));
+      archiveCandidates.push({ path: rel, abs, codeLines: code, isTest, language: analysisLanguage });
+
+      const naming = analyzeNaming(lines, analysisLanguage);
+      const nb = (namingByLang[analysisLanguage] ||= { camel: 0, snake: 0, pascal: 0, constant: 0, neutral: 0, short: 0, total: 0 });
       for (const k of Object.keys(nb)) nb[k] += naming.counts[k];
       for (const [n, c] of Object.entries(naming.shortNames)) shortNameCounts[n] = (shortNameCounts[n] || 0) + c;
 
       todoItems.push(...extractTodos(rel, lines));
 
-      if (EXPORT_LANGUAGES.has(language)) {
-        exportsList.push(...collectExports(rel, lines, language));
-        exportSources.push({ path: rel, abs, language });
+      if (EXPORT_LANGUAGES.has(analysisLanguage)) {
+        exportsList.push(...collectExports(rel, lines, analysisLanguage));
+        exportSources.push({ path: rel, abs, language: analysisLanguage });
       }
 
-      if (!isTest) dup.addFile(rel, normalizeCodeLines(lines));
+      if (!isTest) dup.addFile(rel, normalizeCodeLines(lines), analysisLanguage);
 
       report = {
-        path: rel, language, sizeBytes: stat.size, isTest,
+        path: rel, language: lang.name, type: lang.type, category, sizeBytes: stat.size, isTest,
         totalLines: lines.length, blankLines: blank, commentLines: comment, codeLines: code,
         functionCount, cyclomaticComplexity: complexity, maxNesting: fm.deepestNesting,
       };
@@ -251,48 +317,47 @@ function analyzeRepository(rootDir) {
       const lines = text.split(/\r\n|\r|\n/);
       const blank = lines.filter((l) => l.trim() === "").length;
       report = {
-        path: rel, language, sizeBytes: stat.size, isTest,
+        path: rel, language: lang.name, type: lang.type, category, sizeBytes: stat.size, isTest,
         totalLines: lines.length, blankLines: blank, commentLines: 0, codeLines: lines.length - blank,
         functionCount: 0, cyclomaticComplexity: 0, maxNesting: 0,
       };
     }
 
-    const bucket = (languageStats[language] ||= {
-      language, files: 0, totalLines: 0, codeLines: 0, commentLines: 0, blankLines: 0, functionCount: 0, complexitySum: 0,
-    });
-    bucket.files++;
-    bucket.totalLines += report.totalLines;
-    bucket.codeLines += report.codeLines;
-    bucket.commentLines += report.commentLines;
-    bucket.blankLines += report.blankLines;
-    bucket.functionCount += report.functionCount;
-    bucket.complexitySum += report.cyclomaticComplexity;
+    composition[category].files++;
+    composition[category].lines += report.codeLines;
+    composition[category].bytes += stat.size;
+
+    // The language chart describes the student's own code: source, tests,
+    // markup and scripts. Docs, data, vendored and generated files stay out.
+    if (["source", "tests", "markup", "scripts"].includes(category)) {
+      const bucket = (languageStats[lang.name] ||= {
+        language: lang.name, type: lang.type, color: lang.color, files: 0, totalLines: 0, codeLines: 0, commentLines: 0,
+        blankLines: 0, functionCount: 0, complexitySum: 0, bytes: 0,
+      });
+      bucket.files++;
+      bucket.totalLines += report.totalLines;
+      bucket.codeLines += report.codeLines;
+      bucket.commentLines += report.commentLines;
+      bucket.blankLines += report.blankLines;
+      bucket.functionCount += report.functionCount;
+      bucket.complexitySum += report.cyclomaticComplexity;
+      bucket.bytes += stat.size;
+    }
     fileReports.push(report);
   }
 
   // ---- Aggregates ---------------------------------------------------------
-  let totalCodeLines = 0;
-  let totalCommentLines = 0;
-  let totalBlankLines = 0;
-  let totalFunctions = 0;
-  let totalComplexity = 0;
-  let codeLanguageFiles = 0;
+  const analyzable = (f) => ANALYZABLE.has(f.language) && (f.category === "source" || f.category === "tests");
+  const deepReports = fileReports.filter(analyzable);
+  const totalCodeLines = deepReports.reduce((s, f) => s + f.codeLines, 0);
+  const totalCommentLines = deepReports.reduce((s, f) => s + f.commentLines, 0);
+  const totalBlankLines = deepReports.reduce((s, f) => s + f.blankLines, 0);
+  const totalFunctions = deepReports.reduce((s, f) => s + f.functionCount, 0);
+  const totalComplexity = deepReports.reduce((s, f) => s + f.cyclomaticComplexity, 0);
+  const codeLanguageFiles = deepReports.length;
 
-  const languageBreakdown = Object.values(languageStats)
-    .map((b) => {
-      if (CODE_LANGUAGES.has(b.language)) {
-        totalCodeLines += b.codeLines;
-        totalCommentLines += b.commentLines;
-        totalBlankLines += b.blankLines;
-        totalFunctions += b.functionCount;
-        totalComplexity += b.complexitySum;
-        codeLanguageFiles += b.files;
-      }
-      return b;
-    })
-    .sort((a, b) => b.totalLines - a.totalLines);
-
-  const totalLinesAll = languageBreakdown.reduce((s, b) => s + b.totalLines, 0);
+  const languageBreakdown = Object.values(languageStats).sort((a, b) => b.codeLines - a.codeLines);
+  const totalLinesAll = fileReports.reduce((s, f) => s + f.totalLines, 0);
   const commentRatio = totalCodeLines + totalCommentLines > 0 ? totalCommentLines / (totalCodeLines + totalCommentLines) : 0;
 
   // Functions
@@ -306,7 +371,8 @@ function analyzeRepository(rootDir) {
     miWeight += f.length;
   }
   const maintainabilityIndex = miWeight ? r1(miWeighted / miWeight) : null;
-  const pick = (cmp) => [...fnStats].sort(cmp).slice(0, 10);
+  const publicFn = (f) => ({ file: f.file, name: f.name, line: f.line, length: f.length, complexity: f.complexity, nesting: f.nesting, params: f.params });
+  const pick = (cmp) => [...fnStats].sort(cmp).slice(0, 10).map(publicFn);
 
   const functions = {
     analyzed: nFn,
@@ -399,20 +465,32 @@ function analyzeRepository(rootDir) {
   // Duplication
   const duplication = dup.result();
 
-  // Unused code (heuristic)
+  // Unused code (heuristic): exports for JS/TS, never-referenced functions for every language
   const entryFiles = readEntryFiles(rootDir, allRel);
   const { candidates, unused } = findUnusedExports(exportsList, exportSources, entryFiles);
+  const exportedNames = new Set(exportsList.map((e) => `${e.file}:${e.name}`));
+  const unusedFns = findUnusedFunctions(
+    functionDefs.filter((d) => !exportedNames.has(`${d.file}:${d.name}`)),
+    referenceFiles
+  );
   const importFiles = new Set(unusedImports.map((i) => i.file));
+  const deadItems = [
+    ...unused.map((e) => ({ file: e.file, name: e.name, line: e.line, kind: e.kind, language: e.language })),
+    ...unusedFns.unused.map((f) => ({ file: f.file, name: f.name, line: f.line, kind: "function", language: f.language })),
+  ];
+  const deadCandidates = candidates + unusedFns.candidates;
   const deadCode = {
-    candidates,
-    unusedCount: unused.length,
-    unusedPercent: candidates ? r1((unused.length / candidates) * 100) : 0,
-    items: unused.slice(0, 15).map((e) => ({ file: e.file, name: e.name, line: e.line, kind: e.kind })),
+    candidates: deadCandidates,
+    unusedCount: deadItems.length,
+    unusedPercent: deadCandidates ? r1((deadItems.length / deadCandidates) * 100) : 0,
+    items: deadItems.slice(0, 25),
+    byLanguage: Object.entries(
+      deadItems.reduce((m, d) => ((m[d.language || "Other"] = (m[d.language || "Other"] || 0) + 1), m), {})
+    ).map(([language, count]) => ({ language, count })),
     unusedImportCount: unusedImports.length,
     unusedImportFiles: importFiles.size,
     unusedImports: unusedImports.slice(0, 20),
-    // Unused exports plus unused imports, relative to the code that is there.
-    deadIndexPer1kLines: totalCodeLines ? r2(((unused.length + unusedImports.length) / totalCodeLines) * 1000) : 0,
+    deadIndexPer1kLines: totalCodeLines ? r2(((deadItems.length + unusedImports.length) / totalCodeLines) * 1000) : 0,
   };
 
   // Secrets
@@ -429,6 +507,9 @@ function analyzeRepository(rootDir) {
 
   manifestPaths.sort((a, b) => a.split("/").length - b.split("/").length);
 
+  const sourceLines = composition.source.lines;
+  const studentAuthored = ["source", "tests", "markup", "scripts"];
+
   return {
     summary: {
       totalFiles,
@@ -438,6 +519,8 @@ function analyzeRepository(rootDir) {
       totalBytes,
       totalLines: totalLinesAll,
       totalCodeLines,
+      sourceCodeLines: sourceLines,
+      testCodeLines: composition.tests.lines,
       totalCommentLines,
       totalBlankLines,
       totalFunctions,
@@ -448,9 +531,18 @@ function analyzeRepository(rootDir) {
       maintainabilityIndex,
     },
     languageBreakdown,
-    largestFiles: [...fileReports].sort((a, b) => b.totalLines - a.totalLines).slice(0, 10),
+    languages: {
+      computed: linguistBreakdown(linguistRecords),
+      github: null,
+      headerContext: langContext,
+    },
+    composition,
+    largestFiles: fileReports
+      .filter((f) => studentAuthored.includes(f.category))
+      .sort((a, b) => b.codeLines - a.codeLines)
+      .slice(0, 10),
     mostComplexFiles: fileReports
-      .filter((f) => CODE_LANGUAGES.has(f.language) && !f.isTest)
+      .filter((f) => ANALYZABLE.has(f.language) && f.category === "source")
       .sort((a, b) => b.cyclomaticComplexity - a.cyclomaticComplexity)
       .slice(0, 10),
     functions,
@@ -474,13 +566,17 @@ function analyzeRepository(rootDir) {
     internals: {
       allRel,
       importsByFile,
+      declarations,
       sourceFilePaths,
       envUsage,
       fingerprintsByFile: dup.fingerprints,
-      fileRecords: fileReports.map((f) => ({ path: f.path, codeLines: f.codeLines, isTest: f.isTest, language: f.language })),
+      fileRecords: fileReports.map((f) => ({
+        path: f.path, codeLines: f.codeLines, isTest: f.isTest, language: f.language, type: f.type, category: f.category,
+      })),
       godFiles,
       archiveCandidates,
       functionStats: fnStats,
+      referenceFiles: referenceFiles.map((f) => ({ path: f.path, text: f.text })),
     },
   };
 }

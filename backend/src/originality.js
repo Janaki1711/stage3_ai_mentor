@@ -1,7 +1,6 @@
 // Distinguishes student-written code from generated scaffolding, and compares a
 // submission's code fingerprint against previously analyzed repositories.
 
-const { isGeneratedPath } = require("./paths");
 
 const TEMPLATES = [
   {
@@ -71,53 +70,58 @@ function detectTemplates(allRel) {
   return detected;
 }
 
+// Splits every file into where its lines come from. Only "source" files that
+// are not starter-kit scaffolding count as student-written code; HTML, docs,
+// config, vendored libraries and generated output are reported separately so
+// the totals add up without inflating the student's own figure.
 function classifyFiles(fileRecords, templates, singleTouchFiles) {
   const templatePatterns = templates.flatMap((t) => t.patterns);
   const untouched = new Set(singleTouchFiles || []);
-
-  let boilerplateFiles = 0;
-  let boilerplateLines = 0;
-  let generatedFiles = 0;
-  let generatedLines = 0;
-  let effectiveFiles = 0;
-  let effectiveLines = 0;
-  let testLines = 0;
+  const bucket = () => ({ files: 0, lines: 0 });
+  const parts = {
+    effective: bucket(),
+    scaffold: bucket(),
+    vendored: bucket(),
+    generated: bucket(),
+    tests: bucket(),
+    markup: bucket(),
+    scripts: bucket(),
+    docs: bucket(),
+    data: bucket(),
+  };
   const boilerplateSet = new Set();
   const samples = [];
+  const add = (key, f) => {
+    parts[key].files++;
+    parts[key].lines += f.codeLines;
+  };
 
   for (const f of fileRecords) {
-    if (f.isTest) {
-      testLines += f.codeLines;
-      continue;
-    }
-    if (isGeneratedPath(f.path)) {
-      generatedFiles++;
-      generatedLines += f.codeLines;
-      boilerplateSet.add(f.path);
-      continue;
-    }
+    const cat = f.category || (f.isTest ? "tests" : "source");
     const isTemplate = templatePatterns.some((re) => re.test(f.path)) || COMMON_BOILERPLATE.some((re) => re.test(f.path));
-    if (isTemplate) {
-      boilerplateFiles++;
-      boilerplateLines += f.codeLines;
+
+    if (cat === "generated" || cat === "vendored") {
+      boilerplateSet.add(f.path);
+      // Only program code inflates a student's line count; a vendored
+      // stylesheet or generated JSON is reported but does not dilute it.
+      if (f.type === "programming") add(cat, f);
+      continue;
+    }
+    if (cat === "source" && isTemplate) {
+      add("scaffold", f);
       boilerplateSet.add(f.path);
       if (samples.length < 10 && f.codeLines > 0) samples.push({ path: f.path, lines: f.codeLines });
       continue;
     }
-    effectiveFiles++;
-    effectiveLines += f.codeLines;
+    if (cat === "source") add("effective", f);
+    else if (parts[cat]) add(cat, f);
+    if (isTemplate) boilerplateSet.add(f.path);
   }
 
-  const untouchedRecords = fileRecords.filter((f) => !f.isTest && !boilerplateSet.has(f.path) && untouched.has(f.path));
+  const untouchedRecords = fileRecords.filter((f) => f.category === "source" && !boilerplateSet.has(f.path) && untouched.has(f.path));
 
   return {
-    boilerplateFiles,
-    boilerplateLines,
-    generatedFiles,
-    generatedLines,
-    effectiveFiles,
-    effectiveLines,
-    testLines,
+    parts,
     boilerplateSet,
     boilerplateSamples: samples,
     untouchedFiles: untouchedRecords.length,
@@ -131,19 +135,17 @@ function analyzeOriginality({ allRel, fileRecords, fingerprintsByFile, singleTou
   const breakdown = classifyFiles(fileRecords, templates, singleTouchFiles);
 
   // Fingerprint only student-written code so two CRA projects do not look identical.
-  const hashes = new Set();
-  for (const [file, list] of fingerprintsByFile) {
+  const exact = new Set();
+  const structural = new Set();
+  for (const [file, fp] of fingerprintsByFile) {
     if (breakdown.boilerplateSet.has(file)) continue;
-    for (const h of list) {
-      hashes.add(h);
-      if (hashes.size >= 6000) break;
-    }
-    if (hashes.size >= 6000) break;
+    for (const h of fp.exact) if (exact.size < 6000) exact.add(h);
+    for (const h of fp.structural) if (structural.size < 6000) structural.add(h);
   }
-  const fingerprint = [...hashes];
+  const fingerprint = { exact: [...exact], structural: [...structural] };
 
   let similar = [];
-  if (store && fingerprint.length >= 20) {
+  if (store && fingerprint.exact.length + fingerprint.structural.length >= 20) {
     try {
       similar = store.findSimilar(fingerprint, repoUrl);
     } catch {
@@ -151,23 +153,40 @@ function analyzeOriginality({ allRel, fileRecords, fingerprintsByFile, singleTou
     }
   }
 
-  const totalNonTest = breakdown.effectiveLines + breakdown.boilerplateLines + breakdown.generatedLines;
+  const p = breakdown.parts;
+  // Share of program code that the student wrote, against everything that
+  // could have been copied in instead (templates, vendored and generated code).
+  const programTotal = p.effective.lines + p.scaffold.lines + p.vendored.lines + p.generated.lines;
 
   return {
     templates: templates.map((t) => ({ name: t.name, confidence: t.confidence })),
-    effectiveCodeLines: breakdown.effectiveLines,
-    effectiveFiles: breakdown.effectiveFiles,
-    boilerplateLines: breakdown.boilerplateLines,
-    boilerplateFiles: breakdown.boilerplateFiles,
-    generatedLines: breakdown.generatedLines,
-    generatedFiles: breakdown.generatedFiles,
-    testLines: breakdown.testLines,
-    effectivePercent: totalNonTest ? Math.round((breakdown.effectiveLines / totalNonTest) * 1000) / 10 : null,
+    effectiveCodeLines: p.effective.lines,
+    effectiveFiles: p.effective.files,
+    boilerplateLines: p.scaffold.lines,
+    boilerplateFiles: p.scaffold.files,
+    generatedLines: p.generated.lines,
+    generatedFiles: p.generated.files,
+    vendoredLines: p.vendored.lines,
+    vendoredFiles: p.vendored.files,
+    testLines: p.tests.lines,
+    composition: [
+      { key: "effective", label: "Student-written source", ...p.effective },
+      { key: "tests", label: "Tests", ...p.tests },
+      { key: "markup", label: "Markup & styles", ...p.markup },
+      { key: "scripts", label: "Build & shell scripts", ...p.scripts },
+      { key: "scaffold", label: "Starter-kit scaffolding", ...p.scaffold },
+      { key: "vendored", label: "Third-party libraries", ...p.vendored },
+      { key: "generated", label: "Generated code", ...p.generated },
+      { key: "docs", label: "Documentation", ...p.docs },
+      { key: "data", label: "Config & data", ...p.data },
+    ],
+    effectivePercent: programTotal ? Math.round((p.effective.lines / programTotal) * 1000) / 10 : null,
     boilerplateSamples: breakdown.boilerplateSamples,
     untouchedFiles: breakdown.untouchedFiles,
     untouchedLines: breakdown.untouchedLines,
     untouchedSamples: breakdown.untouchedSamples,
-    fingerprintBlocks: fingerprint.length,
+    fingerprintBlocks: fingerprint.exact.length,
+    structuralBlocks: fingerprint.structural.length,
     similarSubmissions: similar,
     fingerprint,
     boilerplateSetPaths: [...breakdown.boilerplateSet],

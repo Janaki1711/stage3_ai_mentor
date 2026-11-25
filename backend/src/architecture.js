@@ -3,6 +3,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { isStdlib } = require("./stdlib");
 
 const JS_EXT = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue"];
 const IMPORT_PATTERNS = [
@@ -96,36 +97,61 @@ function findCycles(graph) {
   return cycles;
 }
 
+const DB_PACKAGES = /^(sqlite3|mysql|mysql2|mysqlclient|pymysql|psycopg2?|psycopg|pg|pg-promise|mongodb|mongoose|pymongo|sequelize|typeorm|prisma|@prisma\/client|knex|better-sqlite3|sqlalchemy|peewee|django|tortoise|redis|ioredis|motor|asyncpg|aiosqlite|databases|cx_oracle|pyodbc|firebase|firebase-admin)$/i;
+const WEB_PACKAGES = /^(flask|django|fastapi|express|koa|hapi|@hapi\/hapi|restify|@nestjs\/core|aiohttp|tornado|bottle|falcon|sanic|starlette|pyramid)$/i;
+
+function topPackage(spec) {
+  const clean = spec.replace(/^node:/, "");
+  return clean.startsWith("@") ? clean.split("/").slice(0, 2).join("/") : clean.split(/[/.]/)[0];
+}
+
 function buildModuleGraph(importsByFile, fileSet) {
   const graph = new Map();
   const fanIn = new Map();
   const external = new Map();
+  const stdlibUsed = new Map();
 
-  for (const [file, specs] of importsByFile) {
+  for (const [file, info] of importsByFile) {
     const targets = new Set();
-    const isPy = file.endsWith(".py");
-    for (const spec of specs) {
+    const isPy = info.language === "Python";
+    for (const spec of info.specs) {
       const resolved = isPy ? resolvePython(file, spec, fileSet) : resolveJs(file, spec, fileSet);
       if (resolved && resolved !== file) {
         targets.add(resolved);
         fanIn.set(resolved, (fanIn.get(resolved) || 0) + 1);
-      } else if (!resolved && !spec.startsWith(".")) {
-        const pkg = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0];
-        if (pkg && !/^[a-z]+:/.test(pkg)) external.set(pkg, (external.get(pkg) || 0) + 1);
+        continue;
       }
+      if (resolved || spec.startsWith(".")) continue;
+      const pkg = topPackage(spec);
+      if (!pkg) continue;
+      if (isStdlib(info.language, spec)) stdlibUsed.set(pkg, (stdlibUsed.get(pkg) || 0) + 1);
+      else external.set(pkg, (external.get(pkg) || 0) + 1);
     }
     graph.set(file, targets);
   }
 
+  // A top-level package or module that lives in the repository is internal.
+  const localRoots = new Set();
+  for (const f of fileSet) {
+    const parts = f.split("/");
+    localRoots.add(parts[0].replace(/\.[jt]sx?$|\.py$/, ""));
+    if ((parts[0] === "src" || parts[0] === "lib") && parts[1]) localRoots.add(parts[1].replace(/\.[jt]sx?$|\.py$/, ""));
+  }
+  for (const name of [...external.keys()]) if (localRoots.has(name)) external.delete(name);
+
   const fanOuts = [...graph.entries()].map(([file, t]) => ({ file, fanOut: t.size, fanIn: fanIn.get(file) || 0 }));
   const cycles = findCycles(graph);
   const totalEdges = fanOuts.reduce((s, f) => s + f.fanOut, 0);
+  const allPackages = [...external.keys(), ...stdlibUsed.keys()];
 
   return {
     modules: graph.size,
     internalEdges: totalEdges,
     avgImportsPerFile: graph.size ? Math.round((totalEdges / graph.size) * 100) / 100 : 0,
     externalPackages: external.size,
+    standardLibraryModules: stdlibUsed.size,
+    usesDatabase: allPackages.some((p) => DB_PACKAGES.test(p)),
+    usesWebFramework: allPackages.some((p) => WEB_PACKAGES.test(p)),
     topExternal: [...external.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([name, count]) => ({ name, count })),
     mostDepended: fanOuts.filter((f) => f.fanIn > 0).sort((a, b) => b.fanIn - a.fanIn).slice(0, 8),
     mostCoupled: fanOuts.filter((f) => f.fanOut > 0).sort((a, b) => b.fanOut - a.fanOut).slice(0, 8),
@@ -160,17 +186,17 @@ function analyzeFolders(sourceFiles) {
 }
 
 const README_SECTIONS = [
-  { key: "setup", label: "Installation / setup", re: /^#{1,6}.*\b(install|setup|set up|getting started|prerequisite|requirement|installation)\b/im },
-  { key: "usage", label: "Usage / how to run", re: /^#{1,6}.*\b(usage|how to (?:use|run)|running|run the|quick ?start|example)\b/im },
-  { key: "features", label: "Features", re: /^#{1,6}.*\b(feature|functionalit|what it does|modules?)\b/im },
-  { key: "stack", label: "Tech stack", re: /^#{1,6}.*\b(tech|stack|built with|technolog|architecture|dependencies)\b/im },
-  { key: "media", label: "Screenshots / demo", re: /!\[[^\]]*\]\(|<img\s|^#{1,6}.*\b(screenshot|demo|preview)\b/im },
-  { key: "author", label: "Authors / team", re: /^#{1,6}.*\b(author|team|contributor|credits?|developed by)\b/im },
+  { key: "setup", label: "Installation / setup", re: /^#{1,6}.*\b(install\w*|setup|set up|getting started|prerequisites?|requirements?|quick ?start|build|dependencies)\b/im, text: /\b(pip3? install|npm (?:install|i)\b|yarn (?:add|install)|apt(?:-get)? install|brew install|docker (?:build|compose)|git clone)\b/i },
+  { key: "usage", label: "Usage / how to run", re: /^#{1,6}.*\b(usage|how to (?:use|run)|running|run(?:ning)? (?:the|with|locally)|quick ?start|examples?|cli|commands?|getting started)\b/im, text: /\b(python3? \S+\.py|node \S+\.js|npm (?:run|start)|flask run|uvicorn)\b/i },
+  { key: "features", label: "Features", re: /^#{1,6}.*\b(features?|functionalit\w+|what (?:it|this) does|capabilit\w+|highlights|overview|about|introduction|description|how it works)\b/im },
+  { key: "stack", label: "Tech stack / structure", re: /^#{1,6}.*\b(tech\w*|stack|built with|technolog\w+|architecture|project structure|structure|folder|directory|layout|dependencies|libraries)\b/im },
+  { key: "media", label: "Screenshots / demo", re: /!\[[^\]]*\]\(|<img\s|^#{1,6}.*\b(screenshots?|demo|preview|gallery)\b/im },
+  { key: "author", label: "Authors / team", re: /^#{1,6}.*\b(authors?|team|contributors?|credits?|developed by|acknowledg\w+|license|licence)\b/im },
 ];
 
 function analyzeReadme(rootDir, allRel) {
   const file = allRel.find((p) => /^readme(?:\.(?:md|rst|txt))?$/i.test(p)) || allRel.find((p) => /^readme\./i.test(p));
-  if (!file) return { present: false, score: 0, sections: README_SECTIONS.map((s) => ({ ...s, found: false, re: undefined })) };
+  if (!file) return { present: false, score: 0, sections: README_SECTIONS.map((s) => ({ key: s.key, label: s.label, found: false })) };
 
   let text = "";
   try {
@@ -184,7 +210,7 @@ function analyzeReadme(rootDir, allRel) {
   const codeBlocks = (text.match(/```/g) || []).length >> 1;
   const images = (text.match(/!\[[^\]]*\]\(|<img\s/gi) || []).length;
   const links = (text.match(/\[[^\]]+\]\(https?:/g) || []).length;
-  const sections = README_SECTIONS.map((s) => ({ key: s.key, label: s.label, found: s.re.test(text) }));
+  const sections = README_SECTIONS.map((s) => ({ key: s.key, label: s.label, found: s.re.test(text) || Boolean(s.text && s.text.test(text)) }));
   const foundCount = sections.filter((s) => s.found).length;
 
   const lengthScore = Math.min(30, (words / 400) * 30);
@@ -205,9 +231,9 @@ function analyzeReadme(rootDir, allRel) {
   };
 }
 
-function analyzeCompleteness(rootDir, allRel, { hasTests, envUsage, hasCI, hasLicense }) {
+function analyzeCompleteness(rootDir, allRel, { hasTests, envUsage, hasCI, hasLicense, graph }) {
   const has = (re) => allRel.some((p) => re.test(p));
-  let runnable = has(/^(?:Makefile|Dockerfile|docker-compose\.ya?ml|mvnw|gradlew|build\.gradle|pom\.xml|CMakeLists\.txt)$/i);
+  let runnable = has(/^(?:Makefile|Dockerfile|docker-compose\.ya?ml|run[\w.-]*\.(?:bat|sh|cmd|ps1)|start[\w.-]*\.(?:bat|sh|cmd)|manage\.py|__main__\.py|main\.py|app\.py|gui\.py)$/i);
   if (!runnable) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
@@ -217,16 +243,32 @@ function analyzeCompleteness(rootDir, allRel, { hasTests, envUsage, hasCI, hasLi
     }
   }
 
+  // A manifest is only needed when the code imports something that is not
+  // part of the language itself; a standard-library-only project needs none.
+  const needsManifest = graph.externalPackages > 0;
+  const hasManifest = has(/(?:^|\/)(?:package\.json|requirements[\w.-]*\.txt|Pipfile|pyproject\.toml|setup\.py|environment\.ya?ml)$/i);
+
   const checks = [
-    { key: "manifest", label: "Dependency manifest", ok: has(/(?:^|\/)(?:package\.json|requirements\.txt|Pipfile|pyproject\.toml|pom\.xml|build\.gradle|Gemfile|go\.mod|Cargo\.toml|composer\.json)$/i) },
+    {
+      key: "manifest", label: "Dependency manifest", ok: hasManifest, na: !needsManifest && !hasManifest,
+      note: !needsManifest && !hasManifest ? "Only the standard library is used, so none is needed." : undefined,
+    },
     { key: "runnable", label: "Build or run script", ok: runnable },
     { key: "tests", label: "Automated tests", ok: hasTests },
     { key: "ci", label: "CI pipeline", ok: hasCI },
     { key: "gitignore", label: ".gitignore", ok: allRel.includes(".gitignore") },
     { key: "license", label: "License", ok: hasLicense },
     { key: "envExample", label: "Example environment file", ok: !envUsage || has(/(?:^|\/)\.env\.(?:example|sample|template)$|(?:^|\/)env\.example$/i), na: !envUsage },
-    { key: "schema", label: "Database schema or migrations", ok: has(/(?:^|\/)(?:migrations?|schema|prisma|alembic)\//i) || has(/\.(?:sql|prisma)$/i), na: false },
-    { key: "apidocs", label: "API documentation", ok: has(/(?:openapi|swagger)[\w.-]*\.(?:ya?ml|json)$/i) || has(/(?:^|\/)docs?\//i) },
+    {
+      key: "schema", label: "Database schema or migrations",
+      ok: has(/(?:^|\/)(?:migrations?|schema|prisma|alembic)\//i) || has(/\.(?:sql|prisma)$/i),
+      na: !graph.usesDatabase, note: !graph.usesDatabase ? "No database library is used." : undefined,
+    },
+    {
+      key: "apidocs", label: "API documentation",
+      ok: has(/(?:openapi|swagger)[\w.-]*\.(?:ya?ml|json)$/i) || has(/(?:^|\/)docs?\//i),
+      na: !graph.usesWebFramework, note: !graph.usesWebFramework ? "No web framework is used." : undefined,
+    },
   ];
 
   const applicable = checks.filter((c) => !c.na);
@@ -243,7 +285,7 @@ function analyzeArchitecture(rootDir, { allRel, importsByFile, sourceFiles, envU
   const graph = buildModuleGraph(importsByFile, fileSet);
   const folders = analyzeFolders(sourceFiles);
   const readme = analyzeReadme(rootDir, allRel);
-  const completeness = analyzeCompleteness(rootDir, allRel, { hasTests, envUsage, hasCI, hasLicense });
+  const completeness = analyzeCompleteness(rootDir, allRel, { hasTests, envUsage, hasCI, hasLicense, graph });
 
   return { graph, folders, readme, completeness, godFiles };
 }

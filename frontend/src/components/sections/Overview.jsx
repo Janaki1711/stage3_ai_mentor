@@ -1,5 +1,6 @@
 import { RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar, ResponsiveContainer } from "recharts";
-import { Badge, Card, Kpi, ProgressBar, Section, fmt, formatBytes, scoreTone } from "../ui";
+import { Badge, Card, Info, Kpi, ProgressBar, Section, fmt, formatBytes, scoreTone } from "../ui";
+import { CATEGORIES } from "../../glossary";
 
 const SEVERITY_TONE = { high: "danger", medium: "warning", low: "info" };
 
@@ -34,6 +35,7 @@ export default function Overview({ data }) {
               <div className="score-row-top">
                 <span className="score-row-label">
                   {c.label}
+                  {CATEGORIES[c.key] && <Info {...CATEGORIES[c.key]} label={c.label} />}
                   <span className="score-row-weight">weight {c.weight}%</span>
                 </span>
                 {c.score === null ? <Badge>n/a</Badge> : <Badge tone={scoreTone(c.score)}>{c.score}</Badge>}
