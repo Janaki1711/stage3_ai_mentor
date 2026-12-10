@@ -112,9 +112,15 @@ function computeScores(m, weightOverrides) {
   // ---- Originality ------------------------------------------------------
   if (originality && originality.effectivePercent !== null) {
     const o = originality;
-    const topMatch = o.similarSubmissions.length ? o.similarSubmissions[0].peakPercent : 0;
-    const parts = [lin(o.effectivePercent, 70, 15), clamp(100 - topMatch * 2.5)];
+    const topSub = o.similarSubmissions.length ? o.similarSubmissions[0] : null;
+    const topMatch = topSub
+      ? Math.max(topSub.peakPercent || 0, topSub.jplagScore || 0, topSub.overallPlagiarismScore || 0)
+      : 0;
+    const parts = [lin(o.effectivePercent, 70, 15), clamp(100 - topMatch * 2.2)];
     let detail = `${o.effectiveCodeLines.toLocaleString()} student-written lines (${o.effectivePercent}% of non-test code)`;
+    if (topSub && topSub.jplagScore >= 15) {
+      detail += `, ${topSub.jplagScore}% JPlag AST match with ${topSub.fullName}`;
+    }
     if (archive && archive.available && archive.checked) {
       parts.push(clamp(100 - archive.matchedLinePercent * 1.6));
       detail += `, ${archive.matched} of ${archive.checked} files found in the public archive`;

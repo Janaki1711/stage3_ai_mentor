@@ -6,3 +6,5 @@ backend/data.sqlite-wal
 backend/data.sqlite-shm
 *.log
 .DS_Store
+.env
+backend/.env

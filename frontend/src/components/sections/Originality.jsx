@@ -2,6 +2,9 @@ import { useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Badge, Card, DataTable, Kpi, ProgressBar, Section, StatLine, chartAxis, chartTooltip, fmt } from "../ui";
 
+const STARS = (n) => "★".repeat(n || 1) + "☆".repeat(Math.max(0, 5 - (n || 1)));
+const factorTone = (score) => (score >= 60 ? "danger" : score >= 30 ? "warning" : "success");
+
 // Student-authored work in blue, everything that is not the student's own in
 // warm or grey tones, so the chart reads at a glance.
 const COMPOSITION_COLORS = {
@@ -19,6 +22,7 @@ const COMPOSITION_COLORS = {
 export default function Originality({ data }) {
   const o = data.originality;
   const [selectedRepoUrl, setSelectedRepoUrl] = useState(null);
+  const [showAllFactors, setShowAllFactors] = useState(false);
   if (!o) return null;
 
   const selectedMatch = selectedRepoUrl ? o.similarSubmissions.find((s) => s.repoUrl === selectedRepoUrl) : null;
@@ -26,6 +30,7 @@ export default function Originality({ data }) {
   const topMatch = o.similarSubmissions.length ? o.similarSubmissions[0] : null;
   const topOverlapScore = topMatch ? (topMatch.overallPlagiarismScore ?? topMatch.peakPercent) : 0;
   const effTone = o.effectivePercent === null ? undefined : o.effectivePercent >= 60 ? "success" : o.effectivePercent >= 35 ? "warning" : "danger";
+  const fs = o.factorSummary || null;
 
   const composition = (o.composition || []).filter((c) => c.files > 0);
   const totalFiles = composition.reduce((s, c) => s + c.files, 0);
@@ -152,26 +157,107 @@ export default function Originality({ data }) {
           rows={o.similarSubmissions}
           empty="No overlap found with any previously analyzed repository."
         />
-        {selectedMatch && (
-          <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
-            <div className="kpi-label" style={{ marginBottom: 8 }}>
-              17-Factor Breakdown vs {selectedMatch.fullName}
+        {selectedMatch && selectedMatch.factors && selectedMatch.factors.length > 0 && (() => {
+          const allFactors = selectedMatch.factors || [];
+          const matchedFactors = allFactors.filter((f) => f.applicable && f.score > 0);
+          const visibleFactors = showAllFactors ? allFactors : (matchedFactors.length ? matchedFactors : allFactors);
+          const copiedPct = selectedMatch.overallPlagiarismScore ?? selectedMatch.peakPercent;
+
+          return (
+            <div style={{ marginTop: 18, paddingTop: 14, borderTop: "1px solid var(--border)" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                <div>
+                  <strong>Plagiarism breakdown vs {selectedMatch.fullName}</strong>
+                  <span style={{ marginLeft: 10, color: "var(--subtle)", fontSize: 13 }}>
+                    {copiedPct}% copied · {selectedMatch.jplagMatchedTiles || 0} AST tiles ({selectedMatch.jplagMatchedTokens || 0} tokens)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowAllFactors((v) => !v)}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                >
+                  {showAllFactors ? `Show matched only (${matchedFactors.length})` : `Show all ${allFactors.length} factors`}
+                </button>
+              </div>
+              <ProgressBar value={copiedPct} tone={copiedPct >= 50 ? "danger" : copiedPct >= 25 ? "warning" : "success"} />
+
+              {selectedMatch.matchedFilePairs && selectedMatch.matchedFilePairs.length > 0 && (
+                <div style={{ marginTop: 12, marginBottom: 12 }}>
+                  <div className="kpi-label" style={{ marginBottom: 6 }}>Matched source files (JPlag AST tiles)</div>
+                  <div className="chips">
+                    {selectedMatch.matchedFilePairs.map((pair) => (
+                      <span key={pair} className="chip mono" style={{ fontSize: 12 }}>{pair}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <DataTable
+                columns={[
+                  { key: "id", label: "#", num: true },
+                  { key: "name", label: "Matched Factor" },
+                  { key: "priority", label: "Priority", render: (f) => <span style={{ color: "#d97706", letterSpacing: 1 }}>{STARS(f.priority)}</span> },
+                  {
+                    key: "score",
+                    label: "Copied %",
+                    num: true,
+                    render: (f) => (f.applicable && f.score !== null ? <Badge tone={factorTone(f.score)}>{f.score}%</Badge> : <span style={{ color: "var(--subtle)" }}>n/a</span>),
+                  },
+                  { key: "detail", label: "Summary" },
+                  {
+                    key: "evidence",
+                    label: "What matched",
+                    render: (f) =>
+                      Array.isArray(f.evidence) && f.evidence.length > 0 ? (
+                        <div className="chips" style={{ gap: 4 }}>
+                          {f.evidence.map((item, idx) => (
+                            <span key={idx} className="chip mono" style={{ fontSize: 11, padding: "2px 7px" }}>
+                              {item}
+                            </span>
+                          ))}
+                        </div>
+                      ) : typeof f.evidence === "string" && f.evidence ? (
+                        <span className="mono" style={{ fontSize: 12 }}>{f.evidence}</span>
+                      ) : (
+                        <span style={{ color: "var(--subtle)" }}>{f.applicable && f.score === 0 ? "no overlap" : "—"}</span>
+                      ),
+                  },
+                ]}
+                rows={visibleFactors}
+                limit={17}
+                empty="No factors matched above 0%."
+              />
             </div>
-            <DataTable
-              columns={[
-                { key: "name", label: "Factor" },
-                { key: "score", label: "Similarity", num: true, render: (f) => (f.applicable && f.score !== null ? `${f.score}%` : "n/a") },
-                { key: "evidence", label: "Evidence", render: (f) => f.evidence || "—" },
-              ]}
-              rows={selectedMatch.factors || []}
-              limit={17}
-            />
-          </div>
-        )}
+          );
+        })()}
         <p className="footnote">
           Overlap is evidence to check by hand, not proof of copying: shared tutorials, common libraries and forked starter code all produce matches.
         </p>
       </Card>
+
+      {fs && (
+        <Card
+          title="Extracted 17-factor fingerprint signals"
+          subtitle="Signals indexed from this repository for JPlag RKR-GST and multi-dimensional comparison."
+          collapsible
+          defaultOpen={false}
+        >
+          <div className="grid grid-4" style={{ marginBottom: 12 }}>
+            <Kpi label="AST tokens (JPlag)" value={fmt(fs.astTokens)} hint={`${fmt(fs.winnowHashes)} Winnow hashes`} />
+            <Kpi label="CFG & Data-Flow" value={fmt(fs.cfgTransitions)} hint={`${fmt(fs.dataFlowEdges)} data-flow edges`} />
+            <Kpi label="Call Graph & Algos" value={fmt(fs.callGraphEdges)} hint={`${fmt(fs.algorithmFunctions)} algo functions`} />
+            <Kpi label="DB, API & UI" value={`${fs.dbTables.length} / ${fs.apiEndpoints.length} / ${fs.uiComponents}`} hint="tables / routes / UI components" />
+          </div>
+          <StatLine label="Architecture layers detected" value={fs.architectureLayers.length ? fs.architectureLayers.join(", ") : "none"} />
+          <StatLine label="Declared & imported packages" value={fmt(fs.dependenciesCount)} />
+          <StatLine label="Database tables / models" value={fs.dbTables.length ? fs.dbTables.slice(0, 8).join(", ") : "none"} />
+          <StatLine label="API endpoints" value={fs.apiEndpoints.length ? fs.apiEndpoints.slice(0, 8).join(", ") : "none"} />
+          <StatLine label="Distinctive identifiers & comments" value={`${fmt(fs.namingIdents)} idents · ${fmt(fs.commentShingles)} comment shingles`} />
+          <StatLine label="Config & Git commit SHAs indexed" value={`${fmt(fs.configItems)} config entries · ${fmt(fs.gitCommitsHashed)} commit SHAs`} />
+        </Card>
+      )}
 
       {o.untouchedSamples.length > 0 && (
         <Card
