@@ -61,13 +61,14 @@ async function checkOllamaStatus() {
   }
 }
 
-function buildOllamaOptions({ numCtx, numPredict, temperature = 0.2, repeatPenalty, topP }) {
+function buildOllamaOptions({ numCtx, numPredict, temperature = 0.2, repeatPenalty, repeatLastN, topP }) {
   const opts = {
     temperature,
     num_ctx: numCtx,
     num_predict: numPredict,
   };
   if (typeof repeatPenalty === "number") opts.repeat_penalty = repeatPenalty;
+  if (typeof repeatLastN === "number") opts.repeat_last_n = repeatLastN;
   if (typeof topP === "number") opts.top_p = topP;
   return opts;
 }
@@ -106,7 +107,7 @@ async function chatWithOllama(messages, { model, timeoutMs = 120000, json = fals
   };
 }
 
-async function streamChatWithOllama(messages, { model, timeoutMs = 120000, numPredict = 280, numCtx = 2048, temperature = 0.2, repeatPenalty, topP, signal } = {}, onToken) {
+async function streamChatWithOllama(messages, { model, timeoutMs = 120000, numPredict = 280, numCtx = 2048, temperature = 0.2, repeatPenalty, repeatLastN, topP, signal } = {}, onToken) {
   const status = await checkOllamaStatus();
   if (!status.available) {
     const err = new Error(status.reason);
@@ -119,7 +120,7 @@ async function streamChatWithOllama(messages, { model, timeoutMs = 120000, numPr
     messages,
     stream: true,
     keep_alive: "30m",
-    options: buildOllamaOptions({ numCtx, numPredict, temperature, repeatPenalty, topP }),
+    options: buildOllamaOptions({ numCtx, numPredict, temperature, repeatPenalty, repeatLastN, topP }),
   };
 
   const timeoutSig = AbortSignal.timeout(timeoutMs);

@@ -3,6 +3,8 @@ const path = require("path");
 const { readTextFileSync } = require("./paths");
 
 const MAX_CHUNKS = 450;
+// Extra room only for the later parts of long functions; whole-file coverage comes first.
+const MAX_CONTINUATION_CHUNKS = 150;
 const MAX_CHUNK_CHARS = 2200;
 const BLOCK_LINES = 45;
 const BLOCK_OVERLAP = 8;
@@ -44,6 +46,7 @@ function clipCode(lines, start1, end1) {
  */
 function extractCodeChunks(rootDir, { allRel, fileRecords, fnStats, readmeFile }) {
   const chunks = [];
+  const continuations = []; // later parts of long functions, added after every file is covered
   const fnByFile = new Map();
   for (const fn of fnStats || []) {
     if (fn.virtual) continue;
@@ -112,7 +115,8 @@ function extractCodeChunks(rootDir, { allRel, fileRecords, fnStats, readmeFile }
       }
       for (const fn of fns) {
         if (chunks.length >= MAX_CHUNKS) break;
-        const { text, endLine } = clipCode(lines, fn.line, fn.endLine || fn.line + fn.length - 1);
+        const fnEnd = fn.endLine || fn.line + fn.length - 1;
+        const { text, endLine } = clipCode(lines, fn.line, fnEnd);
         chunks.push({
           file: f.path,
           startLine: fn.line,
@@ -124,6 +128,25 @@ function extractCodeChunks(rootDir, { allRel, fileRecords, fnStats, readmeFile }
           code: text,
           calls: fn.calls || [],
         });
+        // Long functions: keep the rest searchable too (up to two more parts), so queries and
+        // calls near the end of a function are not lost.
+        let partStart = endLine + 1;
+        for (let part = 2; part <= 3 && partStart <= fnEnd && continuations.length < MAX_CONTINUATION_CHUNKS; part++) {
+          const rest = clipCode(lines, partStart, fnEnd);
+          if (rest.text.trim().length < 40) break;
+          continuations.push({
+            file: f.path,
+            startLine: partStart,
+            endLine: rest.endLine,
+            symbol: fn.name,
+            language: f.language,
+            kind: "function",
+            summary: `${fn.name} (continued, part ${part})`,
+            code: rest.text,
+            calls: [],
+          });
+          partStart = rest.endLine + 1;
+        }
       }
     } else {
       for (let i = 0; i < lines.length && chunks.length < MAX_CHUNKS; i += BLOCK_LINES - BLOCK_OVERLAP) {
@@ -169,7 +192,7 @@ function extractCodeChunks(rootDir, { allRel, fileRecords, fnStats, readmeFile }
     }
   }
 
-  return chunks.map((c) => ({ ...c, searchText: buildSearchText(c) }));
+  return chunks.concat(continuations).map((c) => ({ ...c, searchText: buildSearchText(c) }));
 }
 
-module.exports = { extractCodeChunks, splitCamelAndSnake };
+module.exports = { extractCodeChunks, splitCamelAndSnake, buildSearchText };

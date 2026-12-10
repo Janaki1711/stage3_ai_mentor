@@ -327,8 +327,21 @@ function extractIndentFunctions(lines, language) {
     const m = lines[i].code.match(defRe);
     if (!m) continue;
     const indent = indentOf(lines[i].code);
-    let last = i;
-    for (let j = i + 1; j < lines.length; j++) {
+    // A signature can span lines ("def f(\n    a,\n) -> T:"); its closing line is not indented,
+    // so find where the brackets balance before looking for the body.
+    let sigEnd = i;
+    let balance = 0;
+    for (let j = i; j < lines.length && j < i + 40; j++) {
+      if (lines[j].kind !== "code") continue;
+      for (const ch of lines[j].code) {
+        if (ch === "(" || ch === "[" || ch === "{") balance++;
+        else if (ch === ")" || ch === "]" || ch === "}") balance--;
+      }
+      sigEnd = j;
+      if (balance <= 0) break;
+    }
+    let last = sigEnd;
+    for (let j = sigEnd + 1; j < lines.length; j++) {
       if (lines[j].kind !== "code") continue;
       const ind = indentOf(lines[j].code);
       if (ind <= indent) {

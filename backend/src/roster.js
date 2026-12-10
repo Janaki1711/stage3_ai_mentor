@@ -99,4 +99,31 @@ function parseRoster(text) {
   return { rows, skipped, hasHeader };
 }
 
-module.exports = { parseRoster };
+/** Validates rows sent from the class list on the page: [{ student, identifier, repoUrl }]. */
+function normalizeRows(input) {
+  const rows = [];
+  const skipped = [];
+  const seen = new Set();
+  for (const [i, r] of (Array.isArray(input) ? input : []).entries()) {
+    const parsed = parseGithubUrl(String((r && r.repoUrl) || ""));
+    if (!parsed) {
+      skipped.push({ line: i + 1, reason: "not a GitHub repository link", text: String((r && r.repoUrl) || "").slice(0, 80) });
+      continue;
+    }
+    const canonical = `https://github.com/${parsed.owner}/${parsed.repo}`;
+    if (seen.has(canonical.toLowerCase())) {
+      skipped.push({ line: i + 1, reason: "duplicate repository", text: canonical });
+      continue;
+    }
+    seen.add(canonical.toLowerCase());
+    rows.push({
+      student: String(r.student || "").trim().slice(0, 120) || parsed.owner,
+      identifier: String(r.identifier || "").trim().slice(0, 60) || null,
+      repoUrl: canonical,
+    });
+    if (rows.length >= MAX_ROSTER_ROWS) break;
+  }
+  return { rows, skipped };
+}
+
+module.exports = { parseRoster, normalizeRows, MAX_ROSTER_ROWS };

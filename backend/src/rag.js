@@ -28,13 +28,70 @@ function resolveCacheDir() {
   return process.env.HF_CACHE_DIR || (fs.existsSync("D:\\") ? "D:\\hf_cache" : undefined);
 }
 
+// Plain-language words in a question mapped to the words code uses for the same idea,
+// so "cheapest route" can find getTopKPaths (cost, shortest path) without an exact name match.
+const SYNONYMS = {
+  cheapest: ["cost", "min", "minimum", "shortest", "price", "lowest"],
+  shortest: ["dist", "distance", "min", "path", "cost"],
+  fastest: ["time", "duration", "shortest", "min"],
+  route: ["path", "paths", "routes"],
+  routes: ["route", "endpoint", "path"],
+  path: ["route", "paths"],
+  save: ["insert", "write", "store", "persist", "push", "add", "create"],
+  saved: ["insert", "write", "store", "persist", "save"],
+  store: ["save", "insert", "write", "db", "database"],
+  stored: ["save", "insert", "write", "db", "database"],
+  database: ["db", "table", "sql", "query", "collection", "json"],
+  delete: ["remove", "erase", "drop", "destroy"],
+  update: ["edit", "modify", "set", "patch", "put"],
+  login: ["auth", "signin", "password", "token", "session", "authenticate"],
+  signup: ["register", "auth", "create", "user"],
+  register: ["signup", "create"],
+  user: ["users", "account", "profile"],
+  search: ["find", "query", "filter", "lookup"],
+  find: ["search", "get", "lookup"],
+  book: ["booking", "reserve", "reservation"],
+  booking: ["book", "reserve", "reservation", "bookings"],
+  bookings: ["booking", "book", "reservation"],
+  validate: ["validation", "check", "verify", "sanitize"],
+  validated: ["validation", "check", "verify", "validate"],
+  error: ["exception", "catch", "throw", "fail", "err"],
+  errors: ["exception", "catch", "throw", "error"],
+  api: ["endpoint", "route", "handler"],
+  endpoint: ["route", "api", "handler"],
+  start: ["main", "entry", "init", "run", "listen"],
+  starts: ["main", "entry", "init", "run"],
+  entry: ["main", "start", "index"],
+  config: ["settings", "env", "configuration"],
+  test: ["tests", "spec", "assert"],
+  upload: ["file", "multer", "multipart"],
+  send: ["post", "emit", "notify"],
+  email: ["mail", "smtp"],
+  payment: ["pay", "checkout", "stripe", "razorpay"],
+};
+
 function tokenizeQuery(text) {
   const expanded = `${text} ${splitCamelAndSnake(text)}`.toLowerCase();
   const raw = expanded.match(/[a-z0-9_]{2,}/g) || [];
   return [...new Set(raw.filter((w) => !STOPWORDS.has(w)))];
 }
 
-function lexicalScore(queryTokens, rawQuery, chunk) {
+/** Query tokens plus synonyms (synonyms count less in the lexical score). */
+function expandQueryTokens(tokens) {
+  const extra = [];
+  for (const t of tokens) for (const s of SYNONYMS[t] || []) if (!tokens.includes(s) && !extra.includes(s)) extra.push(s);
+  return extra;
+}
+
+// A chunk that is mostly #include / import lines says little about behaviour.
+function isImportOnlyChunk(chunk) {
+  const lines = String(chunk.code || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^(?:\/\/|#(?!include|import)|\/\*|\*)/.test(l));
+  if (lines.length < 3) return false;
+  const imports = lines.filter((l) => /^(?:#include|#import|import\b|from\s+\S+\s+import|using\s+(?:namespace|static)?|require\(|const\s+\w+\s*=\s*require\(|package\b)/.test(l)).length;
+  return imports / lines.length >= 0.4;
+}
+
+function lexicalScore(queryTokens, rawQuery, chunk, synonymTokens = []) {
   if (!queryTokens.length) return 0;
   const hayFile = (chunk.file || "").toLowerCase();
   const haySym = (chunk.symbol || "").toLowerCase();
@@ -54,6 +111,12 @@ function lexicalScore(queryTokens, rawQuery, chunk) {
   }
   if (haySym && rawLower.includes(haySym)) score += 5;
   if (hayFile && rawLower.includes(path.posix.basename(hayFile))) score += 4;
+  // Synonyms: weaker evidence than the student's own words.
+  for (const tok of synonymTokens) {
+    if (haySym && haySym.includes(tok)) score += 1.5;
+    if (hayFile.includes(tok)) score += 1;
+    if (haySum.includes(tok) || hayCode.includes(tok)) score += 0.6;
+  }
   return score;
 }
 
@@ -316,7 +379,9 @@ async function retrieveRelevantChunks(chunks, query, topK = 6) {
     }
   }
 
-  const rawLex = activeChunks.map((c) => lexicalScore(queryTokens, query, c));
+  const synonymTokens = expandQueryTokens(queryTokens);
+  const wantsImports = /\b(?:imports?|includes?|librar\w*|dependenc\w*|packages?|modules? used|setup|config\w*)\b/i.test(query);
+  const rawLex = activeChunks.map((c) => lexicalScore(queryTokens, query, c, synonymTokens));
   const maxLex = Math.max(1, ...rawLex);
 
   const scored = activeChunks.map((c, idx) => {
@@ -329,6 +394,7 @@ async function retrieveRelevantChunks(chunks, query, topK = 6) {
     if (!wantsMarketing && MARKETING_UI_RE.test(c.file || "")) {
       combined *= 0.45;
     }
+    if (!wantsImports && isImportOnlyChunk(c)) combined *= 0.5;
     return { ...c, score: combined, lexScore: rawLex[idx], vecScore: vec };
   });
 
@@ -357,6 +423,7 @@ async function retrieveRelevantChunks(chunks, query, topK = 6) {
     let s = c.score;
     if (!wantsScripts && SETUP_SCRIPT_RE.test(c.file || "")) s *= 0.55;
     if (!wantsMarketing && MARKETING_UI_RE.test(c.file || "")) s *= 0.45;
+    if (!wantsImports && isImportOnlyChunk(c)) s *= 0.6;
     return { ...c, score: s };
   });
   rerankedPool.sort((a, b) => b.score - a.score);

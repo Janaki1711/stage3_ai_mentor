@@ -33,23 +33,38 @@ export const saveRubric = (name, weights) =>
 
 export const deleteRubric = (id) => request(`/api/rubrics/${id}`, { method: "DELETE" });
 
-export const createBatch = ({ csv, name, weights, rubricId }) =>
+export const createBatch = ({ csv, rows, name, weights, rubricId }) =>
   request("/api/batches", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ csv, name, weights, rubricId }),
+    body: JSON.stringify({ csv, rows, name, weights, rubricId }),
   });
+
+export const addToBatch = (id, rows) =>
+  request(`/api/batches/${id}/items`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rows }),
+  });
+
+export const retryBatch = (id) => request(`/api/batches/${id}/retry`, { method: "POST" });
+
+export const fetchGithubStatus = () => request("/api/github/status");
 
 export const fetchBatches = () => request("/api/batches");
 export const fetchBatch = (id) => request(`/api/batches/${id}`);
 
 export const fetchRepoChat = (id) => request(`/api/analyze/${id}/chat`);
-export const sendRepoChat = (id, question) =>
+export const sendRepoChat = (id, question, history = []) =>
   request(`/api/analyze/${id}/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question }),
+    body: JSON.stringify({ question, history }),
   });
+
+export const clearRepoChat = (id) => request(`/api/analyze/${id}/chat`, { method: "DELETE" });
+
+export const fetchLlmStatus = () => request("/api/llm/status");
 
 export const fetchFocusedViva = (id, focus, { refresh = false } = {}) =>
   request(`/api/analyze/${id}/viva/focus`, {
@@ -98,11 +113,11 @@ async function readNdjsonStream(res, onEvent) {
   return donePayload;
 }
 
-export async function explainRepoChatStream(id, { question, citations, messageId }, { onMeta, onToken, signal } = {}) {
+export async function explainRepoChatStream(id, { question, citations, messageId, history, model, notes }, { onMeta, onToken, signal } = {}) {
   const res = await fetch(`/api/analyze/${id}/chat/explain`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question, citations, messageId }),
+    body: JSON.stringify({ question, citations, messageId, history, model, notes }),
     signal,
   });
   return readNdjsonStream(res, (ev) => {

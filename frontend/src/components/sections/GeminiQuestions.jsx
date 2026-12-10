@@ -3,18 +3,66 @@ import { Badge, Card, Section } from "../ui";
 import { fetchLatestQuestions, fetchQuestionPrompt, generateGeminiQuestions, importGeminiQuestions } from "../../api";
 import { AI_STUDIO_CHAT_URL, recordUsage } from "../../geminiKey";
 
-const CATEGORY_OPTIONS = [
-  ["structure", "Repository structure", "Folders and files, what each part of the project does, the entry point."],
-  ["key_code", "Key files & functions", "Which file or function does what, and how they call each other."],
-  ["database", "Database", "Tables / models, how they relate, and which queries the code runs on them."],
-  ["requirements", "Requirements & design", "How the code implements a feature of the project end to end, and why it is built that way."],
-  ["logic", "Core logic", "What a specific algorithm or function does (more detailed)."],
-  ["error_handling", "Error handling", "Invalid input and failures."],
-  ["security", "Security", "Authentication, validation, secrets."],
-  ["testing", "Testing", "How the code is tested."],
+// Question areas (same ids as the backend). Each one is answerable without opening the code.
+const AREAS = {
+  structure: { label: "Repository structure", asks: "Where a part of the project lives.", example: "Which folder holds the backend? / Which file starts the app?" },
+  key_file: { label: "Key file", asks: "What one important file is for.", example: "What is the role of jsondb.cpp in your project?" },
+  database: { label: "Database", asks: "Which table stores which data (no database: where data is saved).", example: "Which table stores the bookable time slots?" },
+  requirements: { label: "Feature → code", asks: "Which page, route, function and table make one feature work.", example: "Which parts are involved when an admin adds a flight?" },
+  key_function: { label: "Key function", asks: "Which function does a given task.", example: "Which function finds the cheapest route?" },
+  data_model: { label: "Data & tables", asks: "What data is kept and how two tables connect (no database: how data is stored).", example: "How are doctors and appointments connected?" },
+  requirement_location: {
+    label: "Requirement → file",
+    asks: "Which file implements a stated requirement (MCQ options are real files).",
+    example: "The requirement “patients can book a slot” is implemented mainly in which file?",
+    group: "map",
+  },
+  design_to_code: {
+    label: "Design → code",
+    asks: "How a design element (entity, class, screen) appears in the code and what it links to.",
+    example: "Your design has an Appointment entity. Which table implements it, and what is it linked to?",
+    group: "map",
+  },
+  architecture_style: {
+    label: "Architecture style",
+    asks: "Monolith, frontend + backend, microservices or serverless: detected from the repo, so the answer key is checked.",
+    example: "Looking at frontend/ and backend/, which architecture does your project follow?",
+    group: "map",
+  },
+  architecture_to_code: {
+    label: "Architecture → code",
+    asks: "How the project is split into parts, their entry files, and how the parts communicate.",
+    example: "How is your project split into frontend and backend, and how do they talk to each other?",
+    group: "map",
+  },
+  logic: { label: "Core logic", asks: "What an algorithm or function does, in plain words.", example: "What does solve() do and why is it needed?", extra: true },
+  security: { label: "Security", asks: "Which files handle login, access and secrets.", example: "Which file checks that a user is logged in?", extra: true },
+  testing: { label: "Testing", asks: "Which parts are tested and where the tests are.", example: "Where are the tests for the booking routes?", extra: true },
+};
+// Older saved sets used other category ids.
+const LEGACY_LABEL = {
+  key_code: "Key files & functions",
+  code_facts: "Code facts",
+  architecture: "Architecture",
+  data_flow: "Data flow",
+  error_handling: "Error handling",
+  design_choices: "Design choices",
+};
+const areaLabel = (id) => (AREAS[id] ? AREAS[id].label : LEGACY_LABEL[id] || id);
+
+const DEFAULT_PLAN = [
+  { type: "mcq", area: "structure" },
+  { type: "descriptive", area: "key_file" },
+  { type: "mcq", area: "database" },
+  { type: "descriptive", area: "requirements" },
+  { type: "mcq", area: "key_function" },
+  { type: "descriptive", area: "data_model" },
+  { type: "mcq", area: "requirement_location" },
+  { type: "descriptive", area: "design_to_code" },
+  { type: "mcq", area: "architecture_style" },
+  { type: "descriptive", area: "architecture_to_code" },
 ];
-const CATEGORY_LABEL = Object.fromEntries(CATEGORY_OPTIONS.map(([id, label]) => [id, label]));
-const DEFAULT_CATEGORIES = ["structure", "key_code", "database", "requirements"];
+const MAX_QUESTIONS = 15;
 const LETTERS = ["A", "B", "C", "D", "E", "F"];
 const DIFF_TONE = { easy: "success", medium: "info", hard: "danger" };
 
@@ -23,11 +71,18 @@ function fmtTokens(n) {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
 }
 
+function questionText(q, i, withAnswer) {
+  const lines = [`${i + 1}. ${q.question}`];
+  if (q.type === "mcq") q.options.forEach((o, j) => lines.push(`   ${LETTERS[j]}. ${o}`));
+  if (withAnswer) lines.push(q.type === "mcq" ? `   Answer: ${LETTERS[q.correctIndex]} — ${q.answer}` : `   Model answer: ${q.answer}`);
+  return lines.join("\n");
+}
+
 function questionsAsMarkdown(repoName, set) {
   const lines = [`# Viva questions — ${repoName}`, "", `Generated by ${set.model} on ${new Date(set.generatedAt).toLocaleString()}`, ""];
   set.questions.forEach((q, i) => {
     lines.push(`## ${i + 1}. ${q.question}`);
-    lines.push(`*${q.type === "mcq" ? "MCQ" : "Descriptive"} · ${CATEGORY_LABEL[q.category] || q.category} · ${q.difficulty}${q.file ? ` · ${q.file}${q.startLine ? `:${q.startLine}-${q.endLine || q.startLine}` : ""}` : ""}*`);
+    lines.push(`*${q.type === "mcq" ? "MCQ" : "Descriptive"} · ${areaLabel(q.category)} · ${q.difficulty}${q.file ? ` · ${q.file}` : ""}*`);
     lines.push("");
     if (q.evidence) lines.push(`Based on: \`${q.evidence.replace(/`/g, "'")}\``, "");
     if (q.type === "mcq") {
@@ -41,29 +96,77 @@ function questionsAsMarkdown(repoName, set) {
   return lines.join("\n");
 }
 
-/** Same plan as the server: MCQs walk the areas in order, descriptive questions lean to the later (deeper) areas. */
-function questionPlan(count, type, categories) {
-  const cats = CATEGORY_OPTIONS.map(([id]) => id).filter((id) => categories.includes(id));
-  const mcq = type === "mcq" ? count : type === "descriptive" ? 0 : Math.round(count / 2);
-  const desc = count - mcq;
-  const off = desc >= cats.length ? 0 : cats.length - desc;
-  const slots = [];
-  for (let i = 0; i < mcq; i++) slots.push({ type: "mcq", category: cats[i % cats.length] });
-  for (let i = 0; i < desc; i++) slots.push({ type: "descriptive", category: cats[(off + i) % cats.length] });
-  return slots;
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** One editable line of the question plan. */
+function PlanRow({ index, slot, canRemove, onChange, onRemove }) {
+  const area = AREAS[slot.area];
+  return (
+    <li className="gq-slot">
+      <span className="gq-slot-num">{index + 1}</span>
+      <div className="gq-seg" role="group" aria-label={`Question ${index + 1} type`}>
+        {[
+          ["mcq", "MCQ"],
+          ["descriptive", "Descriptive"],
+        ].map(([t, label]) => (
+          <button key={t} type="button" className={slot.type === t ? "gq-seg-on" : ""} aria-pressed={slot.type === t} onClick={() => onChange({ ...slot, type: t })}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <select className="gq-slot-area" value={slot.area} onChange={(e) => onChange({ ...slot, area: e.target.value })} aria-label={`Question ${index + 1} area`}>
+        <optgroup label="Project overview">
+          {Object.entries(AREAS)
+            .filter(([, a]) => !a.extra && !a.group)
+            .map(([id, a]) => (
+              <option key={id} value={id}>{a.label}</option>
+            ))}
+        </optgroup>
+        <optgroup label="Requirements, design & architecture">
+          {Object.entries(AREAS)
+            .filter(([, a]) => a.group === "map")
+            .map(([id, a]) => (
+              <option key={id} value={id}>{a.label}</option>
+            ))}
+        </optgroup>
+        <optgroup label="Deeper (optional)">
+          {Object.entries(AREAS)
+            .filter(([, a]) => a.extra)
+            .map(([id, a]) => (
+              <option key={id} value={id}>{a.label}</option>
+            ))}
+        </optgroup>
+      </select>
+      <div className="gq-slot-text">
+        <span>{area.asks}</span>
+        <span className="gq-slot-example">e.g. “{area.example}”</span>
+      </div>
+      <button type="button" className="gq-slot-remove" disabled={!canRemove} onClick={onRemove} aria-label={`Remove question ${index + 1}`} title="Remove this question">
+        ×
+      </button>
+    </li>
+  );
 }
 
 export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
-  const [count, setCount] = useState(6);
-  const [type, setType] = useState("mixed");
+  const [plan, setPlan] = useState(DEFAULT_PLAN);
   const [difficulty, setDifficulty] = useState("mixed");
-  const [depth, setDepth] = useState("standard");
-  const [categories, setCategories] = useState(DEFAULT_CATEGORIES);
+  const [depth, setDepth] = useState("overview");
   const [set, setSet] = useState(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [revealed, setRevealed] = useState({});
+  const [picked, setPicked] = useState({});
+  const [filter, setFilter] = useState("all");
+  const [copied, setCopied] = useState("");
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState("");
   const [promptStats, setPromptStats] = useState(null);
@@ -72,7 +175,7 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
 
   const repoId = data && data.id;
   const repoName = (data && data.repo && data.repo.fullName) || "repository";
-  const options = { count, type, difficulty, depth, categories };
+  const options = { plan, difficulty, depth };
 
   // The dashboard remounts per report, so this runs once per repository: show the last saved set.
   useEffect(() => {
@@ -91,8 +194,29 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
 
   if (!repoId) return null;
 
-  function toggleCategory(id) {
-    setCategories((prev) => (prev.includes(id) ? (prev.length > 1 ? prev.filter((c) => c !== id) : prev) : [...prev, id]));
+  const isDefaultPlan = plan.length === DEFAULT_PLAN.length && plan.every((s, i) => s.type === DEFAULT_PLAN[i].type && s.area === DEFAULT_PLAN[i].area);
+  const planMcq = plan.filter((s) => s.type === "mcq").length;
+
+  function updateSlot(i, slot) {
+    setPlan((p) => p.map((s, j) => (j === i ? slot : s)));
+  }
+  function addSlot() {
+    setPlan((p) => {
+      if (p.length >= MAX_QUESTIONS) return p;
+      // Alternate the type and take the next overview area.
+      const overview = Object.keys(AREAS).filter((id) => !AREAS[id].extra);
+      const last = p[p.length - 1];
+      return [...p, { type: last && last.type === "mcq" ? "descriptive" : "mcq", area: overview[p.length % overview.length] }];
+    });
+  }
+  function resetAnswers() {
+    setRevealed({});
+    setPicked({});
+  }
+  function showSet(res) {
+    setSet(res);
+    resetAnswers();
+    setFilter("all");
   }
 
   async function generate(refresh = false) {
@@ -108,11 +232,10 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
     try {
       const res = await generateGeminiQuestions(repoId, { options, refresh, key: geminiKey, signal: ac.signal });
       recordUsage(res);
-      setSet(res);
-      setRevealed({});
-      if (res.cached) setNote("Same settings as an earlier run, so the saved questions are shown (no tokens used). Click Regenerate for a new set.");
-      else if (res.questions.length < count) {
-        setNote(`Only ${res.questions.length} of ${count} questions passed the checks (Gemini kept producing generic or line-level ones). Try Regenerate.`);
+      showSet(res);
+      if (res.cached) setNote("Same plan as an earlier run, so the saved questions are shown (no tokens used). Click Regenerate for a new set.");
+      else if (res.questions.length < plan.length) {
+        setNote(`Only ${res.questions.length} of ${plan.length} questions passed the checks (Gemini kept producing generic or too-detailed ones). Try Regenerate.`);
       }
     } catch (err) {
       if (err.name !== "AbortError") setError(err.message);
@@ -130,17 +253,12 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
     try {
       const res = await fetchQuestionPrompt(repoId, options);
       setPromptStats(res.stats);
-      let copied = true;
-      try {
-        // Copy while this page still has focus; opening the new tab first would make this fail.
-        await navigator.clipboard.writeText(res.prompt);
-      } catch {
-        copied = false;
-        setPromptText(res.prompt); // shown in a box for manual copying
-      }
+      // Copy while this page still has focus; opening the new tab first would make this fail.
+      const ok = await copyText(res.prompt);
+      if (!ok) setPromptText(res.prompt); // shown in a box for manual copying
       const studio = window.open(AI_STUDIO_CHAT_URL, "_blank", "noopener,noreferrer");
       setNote(
-        `${copied ? "Prompt copied" : "Prompt ready below (copy it by hand)"} — ${fmtTokens(res.stats.approxTokens)} tokens, code from ${res.stats.filesIncluded} of ${res.stats.filesTotal} files. ` +
+        `${ok ? "Prompt copied" : "Prompt ready below (copy it by hand)"} — about ${fmtTokens(res.stats.approxTokens)} tokens. ` +
           `${studio ? "Paste it into the AI Studio tab" : "Open Google AI Studio (aistudio.google.com) and paste it"}, run it, then copy Gemini's whole reply into the box below.`
       );
       setPasteOpen(true);
@@ -157,12 +275,18 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
     setBusy("import");
     try {
       const res = await importGeminiQuestions(repoId, { options, text: pasteText });
-      setSet(res);
-      setRevealed({});
+      showSet(res);
       setPasteText("");
       setPasteOpen(false);
       const r = res.rejected || {};
-      const skipped = [r.generic ? `${r.generic} generic` : "", r.broken ? `${r.broken} malformed` : "", r.duplicate ? `${r.duplicate} duplicate` : ""].filter(Boolean).join(", ");
+      const skipped = [
+        r.generic ? `${r.generic} not about this repository` : "",
+        r.detailed ? `${r.detailed} too detailed` : "",
+        r.broken ? `${r.broken} malformed` : "",
+        r.duplicate ? `${r.duplicate} duplicate` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
       setNote(`${res.questions.length} questions imported${skipped ? ` (skipped: ${skipped})` : ""}.`);
     } catch (err) {
       setError(err.message);
@@ -180,39 +304,56 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
     URL.revokeObjectURL(a.href);
   }
 
+  async function copyWithFeedback(key, text) {
+    const ok = await copyText(text);
+    setCopied(ok ? key : "");
+    if (!ok) setError("Could not copy to the clipboard.");
+    else setTimeout(() => setCopied((c) => (c === key ? "" : c)), 1500);
+  }
+
   const questions = (set && set.questions) || [];
   const allShown = questions.length > 0 && questions.every((_, i) => revealed[i]);
-  const mcqCount = questions.filter((q) => q.type === "mcq").length;
+  const mcqIdx = questions.map((q, i) => (q.type === "mcq" ? i : -1)).filter((i) => i >= 0);
+  const answered = mcqIdx.filter((i) => picked[i] !== undefined);
+  const correct = answered.filter((i) => picked[i] === questions[i].correctIndex);
+  const visible = questions.map((q, i) => [q, i]).filter(([q]) => filter === "all" || q.type === filter);
   const stats = (set && set.stats) || promptStats;
 
   return (
     <Section
       id="sec-gemini"
       title="AI question generator (Gemini)"
-      description="Viva questions about this repository's structure, key files and functions, database tables and queries, and how the code implements the project. Uses Google Gemini with your own API key; every question comes with an answer key."
+      description="Viva questions about how this project is built: its structure, key files and functions, database and features, and how its requirements, design and architecture map to the code. Every question can be answered by the student without opening the code, and comes with an answer key."
     >
       <Card
-        title="Question settings"
-        subtitle="Gemini gets the folder structure, the key files with their functions, routes and tables, the README and code excerpts. The default set is 6 questions: 3 MCQ and 3 descriptive."
+        title="Question plan"
+        subtitle={`${plan.length} question${plan.length === 1 ? "" : "s"}: ${planMcq} MCQ and ${plan.length - planMcq} descriptive, in this order. Change the type or area of any question, or add and remove questions.`}
         badge={geminiKey ? <Badge tone="success">Gemini key connected</Badge> : <Badge tone="warning">No Gemini key</Badge>}
       >
+        <ol className="gq-slots">
+          {plan.map((slot, i) => (
+            <PlanRow
+              key={i}
+              index={i}
+              slot={slot}
+              canRemove={plan.length > 1}
+              onChange={(s) => updateSlot(i, s)}
+              onRemove={() => setPlan((p) => p.filter((_, j) => j !== i))}
+            />
+          ))}
+        </ol>
+        <div className="gq-plan-tools">
+          <button type="button" className="btn btn-secondary btn-sm" disabled={plan.length >= MAX_QUESTIONS} onClick={addSlot}>
+            + Add question
+          </button>
+          {!isDefaultPlan && (
+            <button type="button" className="link-btn" onClick={() => setPlan(DEFAULT_PLAN)}>
+              Reset to the default 10
+            </button>
+          )}
+        </div>
+
         <div className="gq-controls">
-          <label>
-            Questions
-            <select value={count} onChange={(e) => setCount(Number(e.target.value))}>
-              {[4, 6, 8, 10, 12, 15, 20].map((n) => (
-                <option key={n} value={n}>{n}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Type
-            <select value={type} onChange={(e) => setType(e.target.value)}>
-              <option value="mixed">MCQ + descriptive</option>
-              <option value="mcq">MCQ only</option>
-              <option value="descriptive">Descriptive only</option>
-            </select>
-          </label>
           <label>
             Difficulty
             <select value={difficulty} onChange={(e) => setDifficulty(e.target.value)}>
@@ -223,41 +364,18 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
             </select>
           </label>
           <label>
-            Code sent
+            Code sent to Gemini
             <select value={depth} onChange={(e) => setDepth(e.target.value)}>
-              <option value="focused">Focused (~7k tokens)</option>
-              <option value="standard">Standard (~14k tokens)</option>
-              <option value="deep">Deep (~28k tokens)</option>
+              <option value="overview">None, names only (recommended)</option>
+              <option value="focused">A little code (~3k tokens)</option>
+              <option value="standard">More code (~8k tokens)</option>
             </select>
           </label>
         </div>
-
-        <div className="gq-label">Focus areas</div>
-        <div className="chips gq-chips">
-          {CATEGORY_OPTIONS.map(([id, label, hint]) => (
-            <button
-              key={id}
-              type="button"
-              title={hint}
-              className={`prompt-chip ${categories.includes(id) ? "prompt-chip-active" : ""}`}
-              aria-pressed={categories.includes(id)}
-              onClick={() => toggleCategory(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <div className="gq-plan">
-          <span className="gq-label">Question plan</span>
-          <ol>
-            {questionPlan(count, type, categories).map((slot, i) => (
-              <li key={i}>
-                <span className="kind-tag">{slot.type === "mcq" ? "MCQ" : "Descriptive"}</span> {CATEGORY_LABEL[slot.category] || slot.category}
-              </li>
-            ))}
-          </ol>
-        </div>
+        <p className="gq-hint">
+          Gemini gets the README, the folder structure, each key file with its functions, routes and tables, and the analyzer&apos;s counts.
+          {depth !== "overview" ? " With code included, questions tend to get more detailed." : ""}
+        </p>
 
         <div className="gq-actions">
           <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => generate(false)}>
@@ -267,7 +385,7 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
                 Generating with Gemini…
               </>
             ) : geminiKey ? (
-              "Generate with Gemini"
+              `Generate ${plan.length} question${plan.length === 1 ? "" : "s"}`
             ) : (
               "Connect Gemini key"
             )}
@@ -283,6 +401,11 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
           <button type="button" className="link-btn" onClick={() => setPasteOpen((v) => !v)}>
             {pasteOpen ? "Hide paste box" : "Paste reply"}
           </button>
+          {geminiKey && (
+            <button type="button" className="link-btn" onClick={onOpenSettings} title="Change or remove your Gemini API key">
+              Change Gemini key
+            </button>
+          )}
         </div>
 
         {promptText && (
@@ -310,7 +433,7 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
             <span>{error}</span>
             {/key/i.test(error) && (
               <button type="button" className="link-btn" onClick={onOpenSettings}>
-                AI settings
+                Gemini key
               </button>
             )}
           </div>
@@ -327,7 +450,7 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
           title={`Generated questions (${questions.length})`}
           subtitle={
             <>
-              {mcqCount} MCQ, {questions.length - mcqCount} descriptive · {set.model}
+              {mcqIdx.length} MCQ, {questions.length - mcqIdx.length} descriptive · {set.model}
               {set.generatedAt ? ` · ${new Date(set.generatedAt).toLocaleString()}` : ""}
             </>
           }
@@ -340,40 +463,51 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
                 {set.cached ? " (saved earlier, nothing used now)" : ""}
               </span>
             )}
-            {stats && (
+            {stats && (stats.endpointsCounted > 0 || stats.tablesCounted > 0) && (
               <span>
-                Code sent: {stats.excerpts} excerpts from {stats.filesIncluded} of {stats.filesTotal} files
+                Found in the code: {stats.endpointsCounted} routes{stats.tablesCounted !== undefined ? `, ${stats.tablesCounted} tables` : ""}
+                {stats.factsExact === false ? " (at least — re-analyze for exact counts)" : ""}
               </span>
             )}
-            {stats && (stats.endpointsCounted > 0 || stats.classesCounted > 0 || stats.tablesCounted > 0) && (
-              <span>
-                Verified facts: {stats.endpointsCounted} endpoints, {stats.classesCounted} types
-                {stats.tablesCounted !== undefined ? `, ${stats.tablesCounted} tables, ${stats.queriesCounted || 0} queries` : ""}
-                {stats.factsExact === false ? " (lower bound — re-analyze for exact counts)" : ""}
+            {set.rejected && set.rejected.generic + (set.rejected.detailed || 0) > 0 && (
+              <span title={[...(set.rejected.genericExamples || []), ...(set.rejected.detailedExamples || [])].join("\n")}>
+                Rejected and replaced: <strong>{set.rejected.generic + (set.rejected.detailed || 0)}</strong>
+                {set.rejected.detailed ? ` (${set.rejected.detailed} too detailed)` : ""}
               </span>
             )}
-            {set.rejected && set.rejected.generic > 0 && (
-              <span title={(set.rejected.genericExamples || []).join("\n")}>
-                Rejected as not repo-specific: <strong>{set.rejected.generic}</strong>
-              </span>
-            )}
-            {set.rejected && set.rejected.detailed > 0 && (
-              <span title={(set.rejected.detailedExamples || []).join("\n")}>
-                Rejected as too line-level: <strong>{set.rejected.detailed}</strong>
-              </span>
-            )}
-            {questions.some((q) => "evidenceVerified" in q) && (
-              <span>
-                Checked against the repository: <strong>{questions.filter((q) => q.evidenceVerified).length}</strong> of {questions.length}
+            {mcqIdx.length > 0 && answered.length > 0 && (
+              <span className="gq-score">
+                Practice score: <strong>{correct.length}</strong> / {answered.length} MCQ
+                {answered.length < mcqIdx.length ? ` (${mcqIdx.length - answered.length} left)` : ""}
               </span>
             )}
           </div>
+
           <div className="gq-toolbar">
+            <div className="gq-seg" role="group" aria-label="Show questions">
+              {[
+                ["all", `All (${questions.length})`],
+                ["mcq", `MCQ (${mcqIdx.length})`],
+                ["descriptive", `Descriptive (${questions.length - mcqIdx.length})`],
+              ].map(([f, label]) => (
+                <button key={f} type="button" className={filter === f ? "gq-seg-on" : ""} aria-pressed={filter === f} onClick={() => setFilter(f)}>
+                  {label}
+                </button>
+              ))}
+            </div>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setRevealed(allShown ? {} : Object.fromEntries(questions.map((_, i) => [i, true])))}>
               {allShown ? "Hide all answers" : "Show all answers"}
             </button>
+            {(answered.length > 0 || Object.keys(revealed).length > 0) && (
+              <button type="button" className="btn btn-secondary btn-sm" onClick={resetAnswers}>
+                Start over
+              </button>
+            )}
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => copyWithFeedback("all", questions.map((q, i) => questionText(q, i, false)).join("\n\n"))}>
+              {copied === "all" ? "Copied ✓" : "Copy questions"}
+            </button>
             <button type="button" className="btn btn-secondary btn-sm" onClick={download}>
-              Download (.md)
+              Download with answers (.md)
             </button>
             {set.source !== "ai-studio-paste" && geminiKey && (
               <button type="button" className="btn btn-secondary btn-sm" disabled={Boolean(busy)} onClick={() => generate(true)}>
@@ -383,64 +517,71 @@ export default function GeminiQuestions({ data, geminiKey, onOpenSettings }) {
           </div>
 
           <ol className="gq-list">
-            {questions.map((q, i) => {
+            {visible.map(([q, i]) => {
               const shown = Boolean(revealed[i]);
+              const choice = picked[i];
+              const answeredMcq = q.type === "mcq" && choice !== undefined;
               return (
                 <li key={`${i}-${q.question.slice(0, 20)}`} className="gq-item">
                   <div className="gq-tags">
                     <span className="kind-tag">{q.type === "mcq" ? "MCQ" : "Descriptive"}</span>
-                    <Badge tone="neutral">{CATEGORY_LABEL[q.category] || q.category}</Badge>
+                    <Badge tone="neutral">{areaLabel(q.category)}</Badge>
                     <Badge tone={DIFF_TONE[q.difficulty] || "neutral"}>{q.difficulty}</Badge>
-                    {q.file && (
-                      <span className="mono gq-file">
-                        {q.file}
-                        {q.startLine ? `:${q.startLine}${q.endLine && q.endLine !== q.startLine ? `-${q.endLine}` : ""}` : ""}
-                      </span>
-                    )}
+                    {q.file && <span className="mono gq-file">{q.file}</span>}
+                    <button type="button" className="link-btn gq-copy" onClick={() => copyWithFeedback(`q${i}`, questionText(q, i, false))}>
+                      {copied === `q${i}` ? "Copied ✓" : "Copy"}
+                    </button>
                   </div>
                   <div className="gq-question">
                     {i + 1}. {q.question}
                   </div>
-                  {(q.evidence || (q.refs && q.refs.length > 0)) && (
-                    <div className="gq-evidence">
-                      {q.evidence ? (
-                        <>
-                          <span className="gq-evidence-label">Based on</span>
-                          <code>{q.evidence}</code>
-                        </>
-                      ) : (
-                        <span className="gq-evidence-label gq-unverified" title="The file, function or table this question is based on was not found in the repository; check it before using it.">
-                          Source not found in repository
-                        </span>
-                      )}
-                      {q.refs && q.refs.length > 0 && (
-                        <span className="gq-refs">
-                          Names:{" "}
-                          {q.refs.map((r) => (
-                            <code key={r}>{r}</code>
-                          ))}
-                        </span>
-                      )}
+
+                  {q.type === "mcq" && (
+                    <div className="gq-options" role="radiogroup" aria-label={`Options for question ${i + 1}`}>
+                      {q.options.map((o, j) => {
+                        const isRight = j === q.correctIndex;
+                        const state = answeredMcq || shown ? (isRight ? "right" : j === choice ? "wrong" : "") : "";
+                        return (
+                          <button
+                            key={j}
+                            type="button"
+                            role="radio"
+                            aria-checked={choice === j}
+                            disabled={answeredMcq}
+                            className={`gq-option ${state ? `gq-option-${state}` : ""} ${choice === j ? "gq-option-picked" : ""}`}
+                            onClick={() => setPicked((p) => ({ ...p, [i]: j }))}
+                          >
+                            <span className="letter">{LETTERS[j]}</span>
+                            <span>{o}</span>
+                            {state === "right" && <span className="gq-mark">✓</span>}
+                            {state === "wrong" && <span className="gq-mark">✗</span>}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
-                  {q.type === "mcq" &&
-                    q.options.map((o, j) => (
-                      <div key={j} className={`mcq-option ${shown && j === q.correctIndex ? "mcq-correct" : ""}`}>
-                        <span className="letter">{LETTERS[j]}</span>
-                        <span>{o}</span>
-                      </div>
-                    ))}
+
                   <div className="mcq-answer">
-                    {shown ? (
+                    {answeredMcq || shown ? (
                       <div>
-                        <strong>{q.type === "mcq" ? `Answer: ${LETTERS[q.correctIndex]}` : "Model answer"}</strong> — {q.answer}{" "}
-                        <button type="button" className="link-btn" onClick={() => setRevealed((r) => ({ ...r, [i]: false }))}>
-                          Hide
-                        </button>
+                        {answeredMcq && <strong className={choice === q.correctIndex ? "gq-right" : "gq-wrong"}>{choice === q.correctIndex ? "Correct. " : "Not quite. "}</strong>}
+                        <strong>{q.type === "mcq" ? `Answer: ${LETTERS[q.correctIndex]}` : "Model answer"}</strong> — {q.answer}
+                        {q.evidence && (
+                          <span className="gq-based">
+                            {" "}
+                            Based on <code>{q.evidence}</code>
+                            {!q.evidenceVerified && " (not found in the repository — check it)"}
+                          </span>
+                        )}{" "}
+                        {shown && !answeredMcq && (
+                          <button type="button" className="link-btn" onClick={() => setRevealed((r) => ({ ...r, [i]: false }))}>
+                            Hide
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <button type="button" className="link-btn" onClick={() => setRevealed((r) => ({ ...r, [i]: true }))}>
-                        {q.type === "mcq" ? "Reveal answer" : "Show model answer"}
+                        {q.type === "mcq" ? "Pick an option, or reveal the answer" : "Show model answer"}
                       </button>
                     )}
                   </div>

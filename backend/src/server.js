@@ -26,15 +26,16 @@ const { colorFor } = require("./languages");
 const { repairGarbledUtf16String, cleanProseText } = require("./paths");
 const { buildVivaSheet, generateFocusedViva, refreshProjectViva, streamFocusedVivaAi } = require("./viva");
 const { computeScores } = require("./scoring");
-const { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity, fetchRepoLanguages, fetchForkContribution, forkProvenance } = require("./github");
-const { extractCodeChunks } = require("./chunker");
+const { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity, fetchRepoLanguages, fetchForkContribution, forkProvenance, ghGet, configuredTokens } = require("./github");
+const { extractCodeChunks, buildSearchText } = require("./chunker");
+const { detectArchitectureStyle } = require("./architectureStyle");
 const { extractCodeFacts } = require("./codeFacts");
-const { indexChunkEmbeddings, warmRagModels } = require("./rag");
+const { indexChunkEmbeddings, warmRagModels, embedTexts } = require("./rag");
 const { buildOnboardingReport } = require("./onboarding");
 const { checkOllamaStatus, warmOllamaModel } = require("./llm");
 const { answerRepoQuestion, streamAiExplanation } = require("./chat");
 const { BUILT_IN, DEFAULT_WEIGHTS, validateRubric, normalizeWeights } = require("./rubric");
-const { parseRoster } = require("./roster");
+const { parseRoster, normalizeRows } = require("./roster");
 const { AI_STUDIO_KEY_URL, resolveGeminiKey, checkGeminiKey, modelCascade } = require("./gemini");
 const { CATEGORIES: QUESTION_CATEGORIES, normalizeOptions, optionsKey, buildQuestionPrompt, generateQuestions, importQuestions } = require("./geminiQuestions");
 const store = require("./db");
@@ -64,11 +65,22 @@ function cleanupStaleTempDirs() {
 }
 cleanupStaleTempDirs();
 
-let analysisQueue = Promise.resolve();
-function serializeAnalysis(task) {
-  const next = analysisQueue.then(task, task);
-  analysisQueue = next.catch(() => {});
-  return next;
+// How many repositories are analyzed at the same time (clone + analysis). Each run
+// is mostly waiting on git and the GitHub API, so two at once roughly halves a
+// class run without overloading a laptop CPU.
+const ANALYSIS_CONCURRENCY = Math.max(1, Math.min(4, parseInt(process.env.ANALYSIS_CONCURRENCY, 10) || 2));
+let activeAnalyses = 0;
+const analysisWaiters = [];
+async function serializeAnalysis(task) {
+  if (activeAnalyses >= ANALYSIS_CONCURRENCY) await new Promise((resolve) => analysisWaiters.push(resolve));
+  activeAnalyses++;
+  try {
+    return await task();
+  } finally {
+    activeAnalyses--;
+    const next = analysisWaiters.shift();
+    if (next) next();
+  }
 }
 
 async function cloneRepository(cloneUrl, tempDir, shallow) {
@@ -176,7 +188,7 @@ function runAnalysis(repoUrl, opts = {}) {
   return serializeAnalysis(() => executeAnalysis(repoUrl, opts));
 }
 
-async function executeAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
+async function executeAnalysis(repoUrl, { weights, skipArchive = false, skipEmbeddings = false } = {}) {
   const parsed = parseGithubUrl(repoUrl);
   if (!parsed) {
     const err = new Error("Please provide a valid GitHub repository URL, e.g. https://github.com/owner/repo");
@@ -291,6 +303,17 @@ async function executeAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
       chunks: rawChunks,
       llmStatus,
     });
+    // Monolith / frontend + backend / microservices / serverless, with the evidence (for viva questions).
+    try {
+      architecture.style = detectArchitectureStyle({
+        files: internals.allRel,
+        chunks: rawChunks,
+        entryPoints: onboarding.entryPoints || [],
+        readFile: (rel) => fs.readFileSync(path.join(tempDir, rel), "utf8").slice(0, 20000),
+      });
+    } catch (err) {
+      console.error("architecture style detection failed:", err.message);
+    }
 
     analysis.testing.frameworks = dependencies.testFrameworks;
     const provenance = forkProvenance(metadata);
@@ -354,7 +377,8 @@ async function executeAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
       referenceFiles: internals.referenceFiles,
       llmStatus,
     });
-    const embeddedChunks = await indexChunkEmbeddings(rawChunks);
+    // Class runs skip the slow search indexing; it is done the first time someone opens Code Chat.
+    const embeddedChunks = skipEmbeddings ? rawChunks : await indexChunkEmbeddings(rawChunks);
     const health = buildHealth(metadata, activity, flags, analysis.testing, authorship);
     const scoring = computeScores(
       { ...analysis, flags, dependencies, vulnerabilities, health, architecture, originality, authorship, provenance, archive },
@@ -488,58 +512,112 @@ app.delete("/api/rubrics/:id", (req, res) => {
 // Batch classroom runs
 // ---------------------------------------------------------------------------
 const running = new Set();
+// Parallel workers per class run; each takes the next ticked repository.
+const BATCH_CONCURRENCY = ANALYSIS_CONCURRENCY;
+
+function batchSummary(result) {
+  return {
+    codeLines: result.summary.totalCodeLines,
+    effectiveLines: result.originality.effectiveCodeLines,
+    contributors: result.authorship.available ? result.authorship.contributorCount : null,
+    commits: result.authorship.available ? result.authorship.commitsAnalyzed : null,
+    deletionPercent: result.authorship.available && result.authorship.churn ? result.authorship.churn.deletionPercent : null,
+    atomicPercent: result.authorship.available && result.authorship.granularity ? result.authorship.granularity.atomicPercent : null,
+    testRatio: result.testing.testToSourceRatioPercent,
+    testCases: result.testing.evidence ? result.testing.evidence.cases : 0,
+    isFork: result.provenance.isFork,
+    postForkPercent: result.provenance.postFork && result.provenance.postFork.available ? result.provenance.postFork.codeSharePercent : null,
+    archiveMatches: result.archive.available ? result.archive.matched : null,
+    topOverlap: result.originality.similarSubmissions.length ? result.originality.similarSubmissions[0] : null,
+    categories: result.categories.map((c) => ({ key: c.key, score: c.score })),
+  };
+}
 
 async function processBatch(batchId, weights) {
   if (running.has(batchId)) return;
   running.add(batchId);
-  try {
+  const worker = async () => {
     for (;;) {
-      const item = store.nextPendingItem(batchId);
-      if (!item) break;
-      store.updateBatchItem(item.id, { status: "running" });
+      const item = store.claimNextItem(batchId);
+      if (!item) return;
+      const started = Date.now();
       try {
-        const result = await runAnalysis(item.repo_url, { weights });
+        const result = await runAnalysis(item.repo_url, { weights, skipEmbeddings: true });
         store.updateBatchItem(item.id, {
           status: "done",
           analysis_id: result.id,
           score: result.summary.overallScore,
           grade: result.summary.grade,
-          summary_json: JSON.stringify({
-            codeLines: result.summary.totalCodeLines,
-            effectiveLines: result.originality.effectiveCodeLines,
-            contributors: result.authorship.available ? result.authorship.contributorCount : null,
-            commits: result.authorship.available ? result.authorship.commitsAnalyzed : null,
-            deletionPercent: result.authorship.available && result.authorship.churn ? result.authorship.churn.deletionPercent : null,
-            atomicPercent: result.authorship.available && result.authorship.granularity ? result.authorship.granularity.atomicPercent : null,
-            testRatio: result.testing.testToSourceRatioPercent,
-            testCases: result.testing.evidence ? result.testing.evidence.cases : 0,
-            isFork: result.provenance.isFork,
-            postForkPercent: result.provenance.postFork && result.provenance.postFork.available ? result.provenance.postFork.codeSharePercent : null,
-            archiveMatches: result.archive.available ? result.archive.matched : null,
-            topOverlap: result.originality.similarSubmissions.length ? result.originality.similarSubmissions[0] : null,
-            categories: result.categories.map((c) => ({ key: c.key, score: c.score })),
-          }),
+          summary_json: JSON.stringify({ ...batchSummary(result), seconds: Math.round((Date.now() - started) / 1000) }),
         });
       } catch (err) {
         store.updateBatchItem(item.id, { status: "failed", error: (err.message || "Analysis failed").slice(0, 300) });
       }
     }
+  };
+  try {
+    await Promise.all(Array.from({ length: BATCH_CONCURRENCY }, worker));
     store.setBatchStatus(batchId, "complete");
   } finally {
     running.delete(batchId);
   }
+  // Items added while the last workers were finishing.
+  if (store.nextPendingItem(batchId)) processBatch(batchId, weights).catch((err) => console.error("batch failed", err));
+}
+
+function rowsFromRequest(body) {
+  if (Array.isArray(body.rows)) return normalizeRows(body.rows);
+  return parseRoster(body.csv || "");
 }
 
 app.post("/api/batches", (req, res) => {
-  const { csv, name, rubricId, weights } = req.body || {};
-  const parsed = parseRoster(csv || "");
+  const { name, rubricId, weights } = req.body || {};
+  const parsed = rowsFromRequest(req.body || {});
   if (parsed.error) return res.status(400).json({ error: parsed.error });
-  if (!parsed.rows.length) return res.status(400).json({ error: "No valid GitHub repository URLs were found in that file." });
+  if (!parsed.rows.length) return res.status(400).json({ error: "No valid GitHub repository links were selected." });
 
   const resolved = resolveWeights(rubricId, weights);
   const batchId = store.createBatch({ name, rubricName: resolved.name, weights: resolved.weights, rows: parsed.rows });
   processBatch(batchId, resolved.weights).catch((err) => console.error("batch failed", err));
   res.json({ id: batchId, total: parsed.rows.length, skipped: parsed.skipped, rubric: resolved.name });
+});
+
+// Add more ticked repositories to an existing class run.
+app.post("/api/batches/:id/items", (req, res) => {
+  const batch = store.getBatch(req.params.id);
+  if (!batch) return res.status(404).json({ error: "Class run not found." });
+  const parsed = rowsFromRequest(req.body || {});
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const added = store.addBatchItems(batch.id, parsed.rows);
+  processBatch(batch.id, batch.weights).catch((err) => console.error("batch failed", err));
+  res.json({ id: batch.id, added, skipped: parsed.skipped, alreadyIn: parsed.rows.length - added });
+});
+
+app.post("/api/batches/:id/retry", (req, res) => {
+  const batch = store.getBatch(req.params.id);
+  if (!batch) return res.status(404).json({ error: "Class run not found." });
+  const requeued = store.requeueFailedItems(batch.id);
+  if (requeued) processBatch(batch.id, batch.weights).catch((err) => console.error("batch failed", err));
+  res.json({ id: batch.id, requeued });
+});
+
+// GitHub API quota, so the class page can warn before a big run.
+app.get("/api/github/status", async (req, res) => {
+  const tokens = configuredTokens().length;
+  try {
+    const r = await ghGet("/rate_limit");
+    const data = r.ok ? await r.json() : null;
+    const core = data && data.resources && data.resources.core;
+    res.json({
+      tokens,
+      limit: core ? core.limit : null,
+      remaining: core ? core.remaining : null,
+      resetAt: core ? new Date(core.reset * 1000).toISOString() : null,
+      concurrency: ANALYSIS_CONCURRENCY,
+    });
+  } catch (err) {
+    res.json({ tokens, limit: null, remaining: null, resetAt: null, concurrency: ANALYSIS_CONCURRENCY, error: err.message });
+  }
 });
 
 app.get("/api/batches", (req, res) => res.json(store.listBatches()));
@@ -612,10 +690,34 @@ app.get("/api/llm/status", async (req, res) => {
   res.json(await checkOllamaStatus());
 });
 
+// Reports from class runs are saved without search vectors; build them on first use.
+const embeddingJobs = new Map();
+function ensureChunkEmbeddings(analysisId, chunks) {
+  if (!chunks.length || process.env.DISABLE_EMBEDDINGS === "1") return Promise.resolve(chunks);
+  if (chunks.some((c) => c.embedding && c.embedding.byteLength >= 16)) return Promise.resolve(chunks);
+  if (!embeddingJobs.has(analysisId)) {
+    const job = (async () => {
+      const embedded = await embedTexts(chunks.map((c) => buildSearchText(c)));
+      if (!embedded || !embedded.vectors || embedded.vectors.length !== chunks.length) return chunks;
+      const rows = chunks.map((c, i) => ({ id: c.id, embedding: Buffer.from(new Float32Array(embedded.vectors[i]).buffer) }));
+      store.setChunkEmbeddings(rows);
+      return chunks.map((c, i) => ({ ...c, embedding: rows[i].embedding }));
+    })()
+      .catch((err) => {
+        console.error("lazy embedding failed", err.message);
+        return chunks;
+      })
+      .finally(() => embeddingJobs.delete(analysisId));
+    embeddingJobs.set(analysisId, job);
+  }
+  return embeddingJobs.get(analysisId);
+}
+
 app.get("/api/analyze/:id/chat", async (req, res) => {
   const row = store.getAnalysisById(req.params.id);
   if (!row) return res.status(404).json({ error: "Analysis not found." });
   const chunks = store.getCodeChunks(row.id);
+  ensureChunkEmbeddings(row.id, chunks); // start indexing in the background while the page loads
   const llmStatus = await checkOllamaStatus();
   const messages = store.getChatMessages(row.id).map((m) => ({
     ...m,
@@ -633,9 +735,10 @@ app.post("/api/analyze/:id/chat", async (req, res) => {
   const row = store.getAnalysisById(req.params.id);
   if (!row) return res.status(404).json({ error: "Analysis not found." });
   const question = (req.body && req.body.question) || "";
+  const history = (req.body && req.body.history) || [];
   try {
-    const chunks = store.getCodeChunks(row.id);
-    const reply = await answerRepoQuestion({ analysisId: row.id, result: row.result, chunks, question });
+    const chunks = await ensureChunkEmbeddings(row.id, store.getCodeChunks(row.id));
+    const reply = await answerRepoQuestion({ analysisId: row.id, result: row.result, chunks, question, history });
     let messageId = null;
     if (reply.citations && reply.citations.length) {
       store.saveChatMessage(row.id, "user", String(question).trim());
@@ -647,6 +750,12 @@ app.post("/api/analyze/:id/chat", async (req, res) => {
     console.error("chat failed", err);
     res.status(500).json({ error: err.message || "Chat failed." });
   }
+});
+
+app.delete("/api/analyze/:id/chat", (req, res) => {
+  const row = store.getAnalysisById(req.params.id);
+  if (!row) return res.status(404).json({ error: "Analysis not found." });
+  res.json({ cleared: store.clearChatMessages(row.id) });
 });
 
 function initNdjsonStream(res) {
@@ -672,14 +781,18 @@ function initNdjsonStream(res) {
 app.post("/api/analyze/:id/chat/explain", async (req, res) => {
   const row = store.getAnalysisById(req.params.id);
   if (!row) return res.status(404).json({ error: "Analysis not found." });
-  const { question, citations, messageId } = req.body || {};
+  const { question, citations, messageId, history, model, notes } = req.body || {};
   const { ac, writeEvent } = initNdjsonStream(res);
 
   try {
     const reply = await streamAiExplanation({
       result: row.result,
+      chunks: store.getCodeChunks(row.id),
       question,
       citations,
+      history,
+      model: typeof model === "string" ? model : null,
+      notes: typeof notes === "string" ? notes : "",
       signal: ac.signal,
       onMeta: (meta) => writeEvent({ type: "meta", ...meta }),
       onToken: (text) => writeEvent({ type: "token", text }),
@@ -687,7 +800,7 @@ app.post("/api/analyze/:id/chat/explain", async (req, res) => {
     if (messageId && reply.content) {
       store.updateChatMessageAi(messageId, reply.content, reply.model);
     }
-    writeEvent({ type: "done", content: reply.content, model: reply.model });
+    writeEvent({ type: "done", content: reply.content, model: reply.model, unknownNames: reply.unknownNames || [] });
     res.end();
   } catch (err) {
     if (err.name === "AbortError") {
@@ -865,6 +978,11 @@ app.get("/api/health", (req, res) => res.json({ status: "ok" }));
 
 app.listen(PORT, () => {
   console.log(`GitHub Code Analyzer backend running on http://localhost:${PORT}`);
+  // Class runs interrupted by a restart carry on where they stopped.
+  for (const b of store.interruptedBatches()) {
+    console.log(`resuming class run ${b.id}`);
+    processBatch(b.id, b.weights).catch((err) => console.error("batch failed", err));
+  }
   warmRagModels();
   warmOllamaModel();
 });

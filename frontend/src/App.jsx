@@ -90,9 +90,9 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">
-              Code<em>Analyzer</em>
+              GitHub Code <em>Analyzer</em>
             </div>
-            <div className="brand-sub">Student submission evaluation</div>
+            <div className="brand-sub">Student project evaluation</div>
           </div>
         </div>
 
@@ -116,18 +116,6 @@ export default function App() {
           </button>
         </nav>
 
-        <div className="nav-label">AI</div>
-        <nav className="nav">
-          <button type="button" className={aiSettingsOpen ? "navbtn active" : "navbtn"} onClick={() => setAiSettingsOpen(true)}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
-              <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z" />
-            </svg>
-            <span className="navbtn-label">AI settings</span>
-            <span className={`nav-dot ${geminiKey ? "nav-dot-on" : ""}`} title={geminiKey ? "Gemini key connected" : "No Gemini key"} />
-          </button>
-        </nav>
-
         <div className="nav-label">Recent analyses</div>
         <History items={history} onSelect={openAnalysis} />
 
@@ -137,7 +125,7 @@ export default function App() {
       <div className="shell-main">
         <header className="topbar">
           <div className="crumb">
-            <span>Code Analyzer</span>
+            <span>GitHub Code Analyzer</span>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <polyline points="9 18 15 12 9 6" />
             </svg>
@@ -154,7 +142,7 @@ export default function App() {
         {tab === "single" ? (
           <>
             <div className="search-card">
-              <span className="hero-eyebrow">Stage 3 · Code review</span>
+              <span className="hero-eyebrow">Single repository</span>
               <h1>Evaluate a submission</h1>
               <p>Paste a student's public GitHub repository link to generate a full evaluation report.</p>
               <form className="analyze-form" onSubmit={handleSubmit}>

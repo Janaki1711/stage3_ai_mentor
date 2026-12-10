@@ -10,53 +10,121 @@ const crypto = require("crypto");
 const { isGeneratedPath, repairGarbledUtf16String } = require("./paths");
 const { extractCodeFactsFromChunks } = require("./codeFacts");
 const { buildProjectContextFromSaved } = require("./viva");
+const { detectArchitectureStyle, architectureText } = require("./architectureStyle");
 
-const PROMPT_VERSION = 3; // bump: cached sets from older prompts are not reused
+const PROMPT_VERSION = 5; // bump: cached sets from older prompts are not reused
 
-// The four viva areas (defaults) plus optional deeper ones.
-const CATEGORIES = {
-  structure: "Repository structure: which folders and files exist and what each part of the project is responsible for (frontend / backend / database / scripts), where the entry point is, how the layers are split.",
-  key_code: "Key files and functions: the role of the most important files, classes and functions, which function or file is responsible for a given feature or endpoint, and how they call each other.",
-  database: "Database: the tables / collections / models, what each stores, how they relate, and which queries (select / insert / update / delete) the code runs on them and from where.",
-  requirements: "Requirements and design: how the code implements a feature or requirement of the project end to end (UI → route → function → table), and why it was designed that way.",
-  logic: "Core logic: what a specific algorithm or function does and its complexity.",
-  error_handling: "Error handling: what the code does on invalid input or failures.",
-  security: "Security: authentication, input validation and secrets as they appear in this code.",
-  testing: "Testing: how the code is tested and what is not covered.",
+// Question areas. Each one is answerable by a student who built the project WITHOUT opening the code:
+// what is where, what it is for, which parts work together — never how a function works inside.
+const AREAS = {
+  structure: {
+    label: "Repository structure",
+    asks: "where a part of the project lives: which folder holds the frontend / backend / database files, or which file starts the application",
+    pattern: "Which folder holds <part>? / Which file starts the application?",
+  },
+  key_file: {
+    label: "Key file",
+    asks: "what one important file of the project is for (its role, not how it works inside)",
+    pattern: "What is the role of <file> in your project?",
+  },
+  database: {
+    label: "Database",
+    asks: "which table stores which data",
+    pattern: "Which table stores <data>?",
+    noDb: "where the project saves a kind of data (file, in-memory structure, class)",
+    noDbPattern: "Where does the project save <data>?",
+  },
+  requirements: {
+    label: "Feature → code",
+    asks: "which page, route, function and table/storage are involved when a user uses one feature of the project (names the parts, no step-by-step logic)",
+    pattern: "Which page, route, function and table are involved when a user <does feature>?",
+  },
+  key_function: {
+    label: "Key function",
+    asks: "which function does a given task",
+    pattern: "Which function <does task>?",
+  },
+  data_model: {
+    label: "Data & tables",
+    asks: "what main data the project keeps and how two of its tables are connected",
+    pattern: "What are the main tables, and how are <table A> and <table B> connected?",
+    noDb: "how and where the project stores its data and which files read and write it",
+    noDbPattern: "How and where does your project store its data, and which files read and write it?",
+  },
+  // Requirements, design and architecture mapped to the code.
+  requirement_location: {
+    label: "Requirement → file",
+    asks: "which file mainly implements one stated requirement or feature (quote the requirement from the README, or describe a feature the routes/pages show); the 4 options are real files of this repository",
+    pattern: "The requirement \"<requirement>\" is implemented mainly in which file?",
+  },
+  design_to_code: {
+    label: "Design → code",
+    asks: "how one design element (an entity of the data design, a main class, a use case or a screen) appears in the code: which table, model, class or page implements it and what it is linked to",
+    pattern: "Your design has <entity / class / screen>. Which <table / model / class / page> implements it, and what is it linked to?",
+    noDb: "how one design element (a main class, a module or a screen) appears in the code: which class, file or page implements it and which other part uses it",
+    noDbPattern: "Your design has <class / module / screen>. Which class or file implements it, and which part uses it?",
+  },
+  architecture_style: {
+    label: "Architecture style",
+    asks: "which architecture style the project follows; the 4 options are exactly the four style choices given under ARCHITECTURE, and the correct one is the detected style",
+    pattern: "Looking at <folders / services>, which architecture does your project follow?",
+  },
+  architecture_to_code: {
+    label: "Architecture → code",
+    asks: "how the project's parts (frontend, backend, services or modules) are split into folders, what each part's entry file is, and how the parts communicate (REST, queue, database, function calls)",
+    pattern: "How is your project split into <parts>, and how do they communicate?",
+  },
+  // Optional, deeper areas.
+  logic: { label: "Core logic", asks: "what a specific algorithm or function does, in plain words", pattern: "What does <function> do and why is it needed?" },
+  security: { label: "Security", asks: "how login, access or secrets are handled, by naming the files involved", pattern: "Which file checks <access rule>?" },
+  testing: { label: "Testing", asks: "which parts are tested and where the tests are", pattern: "Where are the tests for <part>?" },
 };
-const DEFAULT_CATEGORIES = ["structure", "key_code", "database", "requirements"];
-// Wording of the database area when the analyzer found no database at all.
-const NO_DB_TEXT = "Data storage (no database detected): where and how the project keeps its data — files, in-memory data structures, classes holding the data — and which functions read and write it.";
+// Backwards-compatible name used by the server's status route.
+const CATEGORIES = Object.fromEntries(Object.entries(AREAS).map(([id, a]) => [id, `${a.label}: ${a.asks}`]));
 
-const DEPTH_BUDGET = { focused: 25000, standard: 50000, deep: 100000 };
+// Default set: 10 questions, MCQ and descriptive alternating, one per area.
+const DEFAULT_PLAN = [
+  { type: "mcq", area: "structure" },
+  { type: "descriptive", area: "key_file" },
+  { type: "mcq", area: "database" },
+  { type: "descriptive", area: "requirements" },
+  { type: "mcq", area: "key_function" },
+  { type: "descriptive", area: "data_model" },
+  { type: "mcq", area: "requirement_location" },
+  { type: "descriptive", area: "design_to_code" },
+  { type: "mcq", area: "architecture_style" },
+  { type: "descriptive", area: "architecture_to_code" },
+];
+
+// "overview" sends no code at all (names and facts only) so questions stay at project level.
+const DEPTH_BUDGET = { overview: 0, focused: 12000, standard: 30000 };
 
 const DIFFICULTY_TEXT = {
-  mixed: "Mix difficulties: roughly 30% easy, 50% medium, 20% hard.",
-  easy: "All questions easy: a student who wrote the code answers them immediately.",
-  medium: "All questions medium: they require understanding how the code works, not just reading names.",
-  hard: "All questions hard: they require reasoning about trade-offs, failure modes and changes to the code.",
+  mixed: "Mix difficulties: some easy, most medium, at most one hard.",
+  easy: "All questions easy: the student answers them immediately.",
+  medium: "All questions medium.",
+  hard: "Harder questions, but still about files, functions, tables and features — never about lines of code.",
 };
 
-function clampInt(v, lo, hi, dflt) {
-  const n = Number.parseInt(v, 10);
-  if (!Number.isFinite(n)) return dflt;
-  return Math.min(hi, Math.max(lo, n));
+function normalizePlan(raw) {
+  const list = Array.isArray(raw) ? raw : [];
+  const plan = list
+    .map((s) => ({ type: s && s.type === "mcq" ? "mcq" : "descriptive", area: s && (s.area || s.category) }))
+    .filter((s) => AREAS[s.area])
+    .slice(0, 15);
+  return plan.length ? plan : DEFAULT_PLAN.map((s) => ({ ...s }));
 }
 
 function normalizeOptions(raw = {}) {
-  const type = ["mixed", "descriptive", "mcq"].includes(raw.type) ? raw.type : "mixed";
   const difficulty = ["mixed", "easy", "medium", "hard"].includes(raw.difficulty) ? raw.difficulty : "mixed";
-  const depth = DEPTH_BUDGET[raw.depth] ? raw.depth : "standard";
-  let categories = Array.isArray(raw.categories) ? raw.categories.filter((c) => CATEGORIES[c]) : [];
-  if (!categories.length) categories = DEFAULT_CATEGORIES;
-  // Keep the four areas in a fixed order so the question plan is stable.
-  categories = Object.keys(CATEGORIES).filter((c) => categories.includes(c));
+  const depth = raw.depth in DEPTH_BUDGET ? raw.depth : "overview";
+  const plan = normalizePlan(raw.plan);
   return {
-    count: clampInt(raw.count, 2, 30, 6),
-    type,
+    count: plan.length,
     difficulty,
     depth,
-    categories: [...new Set(categories)],
+    plan,
+    categories: [...new Set(plan.map((s) => s.area))],
   };
 }
 
@@ -65,32 +133,33 @@ function optionsKey(opts) {
   return `gemini:v${PROMPT_VERSION}:${h}`;
 }
 
-/**
- * Question plan: which type and area each question has. Default (6, mixed, four areas):
- * MCQ structure, MCQ key files/functions, MCQ database, then descriptive key files/functions,
- * descriptive database and descriptive requirements/design.
- */
+/** The question plan: one slot (type + area) per question, in order. */
 function buildPlan(opts) {
-  const n = opts.count;
-  const mcq = opts.type === "mcq" ? n : opts.type === "descriptive" ? 0 : Math.round(n / 2);
-  const desc = n - mcq;
-  const cats = opts.categories;
-  const L = cats.length;
-  const slots = [];
-  for (let i = 0; i < mcq; i++) slots.push({ type: "mcq", category: cats[i % L] });
-  const off = desc >= L ? 0 : L - desc; // descriptive questions lean to the later, deeper areas
-  for (let i = 0; i < desc; i++) slots.push({ type: "descriptive", category: cats[(off + i) % L] });
-  return slots;
+  return opts.plan.map((s) => ({ type: s.type, category: s.area }));
 }
 
-function categoryText(cat, hasDb) {
-  return cat === "database" && !hasDb ? NO_DB_TEXT : CATEGORIES[cat];
+function areaText(area, hasDb) {
+  const a = AREAS[area];
+  const asks = !hasDb && a.noDb ? a.noDb : a.asks;
+  const pattern = !hasDb && a.noDbPattern ? a.noDbPattern : a.pattern;
+  return { label: !hasDb && a.noDb ? `${a.label} (no database: data storage)` : a.label, asks, pattern };
 }
 
 function planText(slots, hasDb) {
   return slots
-    .map((s, i) => `${i + 1}. ${s.type === "mcq" ? "MCQ" : "Descriptive"} — ${s.category}: ${categoryText(s.category, hasDb).split(":")[0]}`)
+    .map((s, i) => {
+      const t = areaText(s.category, hasDb);
+      return `${i + 1}. ${s.type === "mcq" ? "MCQ" : "Descriptive"} — category "${s.category}" (${t.label}): asks ${t.asks}. Pattern: "${t.pattern}"`;
+    })
     .join("\n");
+}
+
+/** Architecture style: stored at analysis time; older reports are detected from the indexed files. */
+function architectureFor(result, chunks) {
+  if (result.architecture && result.architecture.style && result.architecture.style.style) return result.architecture.style;
+  const manifests = ((result.dependencies && result.dependencies.manifests) || []).map((m) => m.path || m.file).filter(Boolean);
+  const files = [...new Set(chunks.map((c) => c.file).concat(manifests))];
+  return detectArchitectureStyle({ files, chunks, entryPoints: (result.onboarding && result.onboarding.entryPoints) || [] });
 }
 
 /** Database facts; older reports lack them in codeFacts, so fall back to the stored chunks. */
@@ -326,6 +395,8 @@ const TOO_DETAILED = [
   /\bline\s*\d+/i, // "on line 54"
   /[;{}]|==|!=|&&|\|\||\+\+|<=|>=/, // code pasted into the question
   /\bwhat (?:is|would be) the (?:value|output) of\b/i,
+  /\btime complexity\b|\bbig[- ]?o\b|\bspace complexity\b/i,
+  /\bwhat happens (?:if|when) .{0,60}\b(?:fails?|is (?:null|empty|missing|invalid))\b/i,
   /\b(?:loop|condition|if[- ]statement|else branch)\b.{0,40}\b(?:bound|check|evaluates?)\b/i,
 ];
 
@@ -354,26 +425,26 @@ function locateEvidence(evidence, preferredFile, chunks) {
 // ---------------------------------------------------------------------------
 const SYSTEM_PROMPT = [
   "You are a university examiner conducting an oral viva (project defence) for a student software project.",
-  "You have the project's repository structure, its key files and functions, its database tables and queries, its README, code excerpts and verified static-analysis facts.",
-  "Your questions check whether the student knows how THEIR project is built: the repository structure, the key files and functions, the database tables and queries, and how the code implements the project's requirements and design.",
+  "You get the project's README, folder structure, key files with their functions, routes and tables, and verified static-analysis facts.",
+  "Your questions check whether the student knows THEIR project at the level of an overview: what is where, what each part is for, and which parts work together.",
   "",
-  "Level of the questions:",
-  "- Ask at the level of folders, files, functions, classes, endpoints, tables and flows — what a student who built the project can answer without opening the code.",
-  "- Do NOT ask about single lines, exact conditions, variable values, loop bounds, syntax or line numbers. Never quote code in the question.",
+  "Level: every question must be answerable by a student who built the project WITHOUT opening the code.",
+  "- ALLOWED: names of folders, files, functions, routes and tables; what each one is for; which parts talk to each other; features from the README.",
+  "- NOT ALLOWED: how a function works inside (algorithms, loops, conditions, complexity), error and edge cases, variable values, single lines, line numbers, code snippets, library internals.",
   "",
   "Hard rules:",
-  "1. REPO-SPECIFIC: every question names at least one real folder, file, function, class, endpoint route or database table of THIS repository, spelled exactly as given.",
-  "2. EVIDENCE: every question has an \"evidence\" field naming what the answer is based on: the file path, function name, table name or route (exactly as given), e.g. \"backend/src/db.js\" or \"saveAnalysis\" or \"users\".",
-  "3. NO GENERIC QUESTIONS. Could this exact question be asked about a different project? Then rewrite it around this project's files, functions and tables. Forbidden: \"What problem does this project solve?\", \"How did you test your code?\", \"Why did you choose this language?\", \"How would you scale the system?\".",
-  "4. Good question patterns (fill in real names):",
-  "   - Structure: \"Which folder/file contains <part of the system>?\", \"What is the role of <folder> compared to <folder>?\", \"Where does the application start (entry point) and what does it set up?\"",
-  "   - Key files and functions: \"Which function handles <feature / route>?\", \"What is <file> responsible for and which other files call it?\", \"Walk through what <function> does for <feature>.\"",
-  "   - Database: \"Which table stores <data>?\", \"How are <table A> and <table B> related?\", \"Which function inserts/updates rows in <table> and when is it called?\"",
-  "   - Requirements and design: \"How does the code implement <feature from the README / project>: which route, function and table are involved?\", \"Why is <feature> split between <file A> and <file B>?\"",
-  "5. FACTS: for counts and names use ONLY the VERIFIED FACTS, KEY FILES and code shown. Never invent a file, function or table.",
-  "6. MCQs have exactly 4 options and one correct answer. Wrong options are real names from this repository (other files, functions or tables) used in the wrong role, so only someone who knows the project picks the right one.",
-  "7. Descriptive questions get a model answer of 2-4 sentences naming the files, functions and tables a good answer must mention.",
+  "1. REPO-SPECIFIC: every question names at least one real folder, file, function, route or table of THIS repository, spelled exactly as given.",
+  "2. EVIDENCE: every question has an \"evidence\" field naming what the answer is based on: one file path, function name, table name or route exactly as given.",
+  "3. NO GENERIC QUESTIONS: never \"What problem does this project solve?\", \"How did you test your code?\", \"Why this language?\", \"How would you scale it?\".",
+  "4. Follow the PLAN exactly: one question per plan line, in that order, with that type, category id and pattern.",
+  "5. Never invent a file, function or table; use only names listed in the input.",
+  "6. MCQ: exactly 4 short options (names, not sentences) and one correct answer. The 3 wrong options are OTHER real names from this repository of the same kind (other files, other functions, other tables).",
+  "7. Descriptive: the model answer is 2-3 sentences that name the parts (files, functions, routes, tables). No step-by-step walkthrough.",
   "8. \"file\" is the main file the question is about, exactly as listed (empty if it is about a folder or the whole project).",
+  "9. Requirement questions quote a requirement or feature from the README in the student's words (or describe one shown by the routes and pages), then ask WHERE or HOW it is implemented, by file, function and table.",
+  "10. Design questions treat the tables/models as the data design (ER entities) and the main classes as the class design; ask which one implements a design element and what it is linked to.",
+  "11. Architecture-style MCQ: the 4 options are exactly the four style choices listed under ARCHITECTURE, and the correct answer is the detected style. Name the folders or services in the question; the answer explains the evidence.",
+  "12. Architecture questions name the real parts (folders/services and their entry files) and how they communicate, as given under ARCHITECTURE.",
 ].join("\n");
 
 function outputFormatText(opts) {
@@ -438,10 +509,8 @@ function taskText(opts, slots, hasDb, n = slots.length) {
   return [
     `Write exactly ${n} viva questions, one per line of this plan, in this order:`,
     planText(slots, hasDb),
-    "Area descriptions:",
-    ...[...new Set(slots.map((s) => s.category))].map((c) => `- ${c}: ${categoryText(c, hasDb)}`),
     DIFFICULTY_TEXT[opts.difficulty],
-    "Use different files, functions and tables across the questions. Requirements questions take a feature from the README or the routes and ask how the code implements it.",
+    "Use different files, functions and tables across the questions. Feature questions take a feature from the README or the routes.",
   ].join("\n");
 }
 
@@ -469,12 +538,16 @@ function buildQuestionPrompt(result, chunks, rawOptions) {
   parts.push(`# VERIFIED FACTS (from static analysis; use these for any count or fact)\n${facts.text}`);
   parts.push(`# REPOSITORY STRUCTURE (folders and their files)\n${folderTreeText(treeFiles)}`);
   if (keyFiles) parts.push(`# KEY FILES (what each file defines, its routes and the tables it uses)\n${keyFiles}`);
-  parts.push(
-    `# CODE EXCERPTS (${sel.picked.length} excerpts from ${sel.filesIncluded} of ${sel.filesTotal} files; to understand the project, not to quote)\n` +
-      sel.picked
-        .map((c) => `--- FILE: ${c.file} (lines ${c.startLine}-${c.endLine})${c.symbol ? ` [${c.symbol}]` : ""}\n${c.code}`)
-        .join("\n\n")
-  );
+  const architecture = architectureFor(result, chunks);
+  parts.push(`# ARCHITECTURE (detected from the repository's folders, manifests and code; use this for architecture questions)\n${architectureText(architecture)}`);
+  if (sel.picked.length) {
+    parts.push(
+      `# CODE EXCERPTS (${sel.picked.length} excerpts from ${sel.filesIncluded} of ${sel.filesTotal} files; only to understand what each part is for — do not ask about the code itself)\n` +
+        sel.picked
+          .map((c) => `--- FILE: ${c.file} (lines ${c.startLine}-${c.endLine})${c.symbol ? ` [${c.symbol}]` : ""}\n${c.code}`)
+          .join("\n\n")
+    );
+  }
   const task = ["# TASK", taskText(opts, slots, facts.hasDb), "Every question must name this repository's files, functions or tables (rules 1-3).", outputFormatText(opts)].join("\n");
   const context = parts.join("\n\n");
   const prompt = `${context}\n\n${task}`;
@@ -486,6 +559,7 @@ function buildQuestionPrompt(result, chunks, rawOptions) {
     // Single block for pasting into Google AI Studio by hand.
     fullText: `${SYSTEM_PROMPT}\n\n${prompt}`,
     knownFiles: new Set(treeFiles),
+    architecture,
     slots,
     hasDb: facts.hasDb,
     stats: {
@@ -592,7 +666,15 @@ function extractJson(text) {
  * Keep only questions that are well-formed AND about this repository.
  * Returns kept questions plus what was rejected and why.
  */
-function validateQuestions(parsed, { knownFiles, categories, vocab, chunks, existing = [] }) {
+// Recognises which of the four style choices an MCQ option means.
+const STYLE_OPTION_RE = {
+  microservices: /micro\s*-?\s*services?/i,
+  serverless: /serverless|backend[- ]as[- ]a[- ]service|\bbaas\b|firebase|supabase only/i,
+  "client-server": /client\s*[–-]?\s*server|separate frontend|frontend\s*\+\s*(?:one\s+)?backend|two[- ]tier/i,
+  monolith: /monolith/i,
+};
+
+function validateQuestions(parsed, { knownFiles, categories, vocab, chunks, architecture, existing = [] }) {
   const list = parsed && Array.isArray(parsed.questions) ? parsed.questions : Array.isArray(parsed) ? parsed : [];
   const out = [];
   const seen = new Set(existing.map((q) => q.question.toLowerCase().replace(/\W+/g, " ").trim().slice(0, 90)));
@@ -622,8 +704,21 @@ function validateQuestions(parsed, { knownFiles, categories, vocab, chunks, exis
       correctIndex = -1;
     }
 
+    // Architecture-style MCQ: the answer key must be the detected style, not the model's guess.
+    const isStyleMcq = type === "mcq" && (q.category === "architecture_style" || options.filter((o) => Object.values(STYLE_OPTION_RE).some((re) => re.test(o))).length >= 3);
+    if (isStyleMcq && architecture && architecture.style) {
+      const right = options.findIndex((o) => STYLE_OPTION_RE[architecture.style].test(o));
+      if (right === -1) {
+        rejected.broken++; // detected style is not among the options
+        continue;
+      }
+      correctIndex = right;
+    }
+
     // Repo-specific check: the question (or its options) must name something that exists in this repository.
-    const refs = vocab ? findRepoReferences(`${question} ${options.join(" ")}`, vocab) : [];
+    // Style questions have generic options, so their answer/evidence may carry the repository names.
+    const refText = isStyleMcq ? `${question} ${options.join(" ")} ${q.answer || ""} ${q.evidence || ""}` : `${question} ${options.join(" ")}`;
+    const refs = vocab ? findRepoReferences(refText, vocab) : [];
     if (vocab && (!refs.length || GENERIC_STEMS.some((re) => re.test(question)) && refs.length < 2)) {
       rejected.generic.push(question);
       continue;
@@ -727,7 +822,7 @@ async function generateQuestions({ result, chunks, options, key, signal }) {
   const built = buildQuestionPrompt(result, chunks, options);
   const vocab = buildRepoVocabulary(result, chunks);
   const want = built.options.count;
-  const validateOpts = { knownFiles: built.knownFiles, categories: built.options.categories, vocab, chunks };
+  const validateOpts = { knownFiles: built.knownFiles, categories: built.options.categories, vocab, chunks, architecture: built.architecture };
   const ask = (prompt, n) =>
     generateWithGemini(key, {
       system: built.system,
@@ -800,7 +895,7 @@ function importQuestions({ result, chunks, options, text }) {
     throw err;
   }
   const vocab = buildRepoVocabulary(result, chunks);
-  const { questions: valid, rejected } = validateQuestions(parsed, { knownFiles: built.knownFiles, categories: built.options.categories, vocab, chunks });
+  const { questions: valid, rejected } = validateQuestions(parsed, { knownFiles: built.knownFiles, categories: built.options.categories, vocab, chunks, architecture: built.architecture });
   // Plan order first, then anything extra the reply contained.
   const plan = pickByPlan(valid, built.slots);
   const questions = plan.picked.concat(valid.filter((q) => !plan.picked.includes(q)));
@@ -828,7 +923,8 @@ function importQuestions({ result, chunks, options, text }) {
 
 module.exports = {
   CATEGORIES,
-  DEFAULT_CATEGORIES,
+  AREAS,
+  DEFAULT_PLAN,
   buildPlan,
   normalizeOptions,
   optionsKey,

@@ -169,6 +169,13 @@ function saveCodeChunks(analysisId, chunks) {
   })();
 }
 
+function setChunkEmbeddings(rows) {
+  const update = db.prepare("UPDATE code_chunks SET embedding = ? WHERE id = ?");
+  db.transaction(() => {
+    for (const r of rows) update.run(r.embedding, r.id);
+  })();
+}
+
 function getCodeChunks(analysisId) {
   return db
     .prepare("SELECT id, file, start_line AS startLine, end_line AS endLine, symbol, language, kind, summary, code, embedding FROM code_chunks WHERE analysis_id = ? ORDER BY id")
@@ -186,6 +193,10 @@ function updateChatMessageAi(messageId, aiExplanation, aiModel = null) {
   if (!messageId) return;
   db.prepare("UPDATE chat_messages SET ai_explanation = ?, ai_model = ? WHERE id = ?")
     .run(aiExplanation || null, aiModel || null, messageId);
+}
+
+function clearChatMessages(analysisId) {
+  return Number(db.prepare("DELETE FROM chat_messages WHERE analysis_id = ?").run(analysisId).changes || 0);
 }
 
 function getChatMessages(analysisId) {
@@ -513,6 +524,52 @@ function nextPendingItem(batchId) {
   return db.prepare("SELECT * FROM batch_items WHERE batch_id = ? AND status = 'pending' ORDER BY id LIMIT 1").get(batchId);
 }
 
+/** Takes the next pending item and marks it running in one step, so parallel workers never share one. */
+function claimNextItem(batchId) {
+  const item = nextPendingItem(batchId);
+  if (!item) return null;
+  db.prepare("UPDATE batch_items SET status = 'running', error = NULL WHERE id = ?").run(item.id);
+  return { ...item, status: "running" };
+}
+
+/** Adds repositories to an existing run (skipping ones already in it) and marks the run as running. */
+function addBatchItems(batchId, rows) {
+  const existing = new Set(
+    db.prepare("SELECT repo_url FROM batch_items WHERE batch_id = ?").all(batchId).map((r) => String(r.repo_url).toLowerCase())
+  );
+  const insertItem = db.prepare("INSERT INTO batch_items (batch_id, student, identifier, repo_url) VALUES (?, ?, ?, ?)");
+  let added = 0;
+  db.transaction(() => {
+    for (const r of rows) {
+      if (existing.has(r.repoUrl.toLowerCase())) continue;
+      existing.add(r.repoUrl.toLowerCase());
+      insertItem.run(batchId, r.student || null, r.identifier || null, r.repoUrl);
+      added++;
+    }
+    db.prepare("UPDATE batches SET total = (SELECT COUNT(*) FROM batch_items WHERE batch_id = ?), status = 'running' WHERE id = ?").run(batchId, batchId);
+  })();
+  return added;
+}
+
+/** Puts failed items back in the queue. */
+function requeueFailedItems(batchId) {
+  const info = db.prepare("UPDATE batch_items SET status = 'pending', error = NULL WHERE batch_id = ? AND status = 'failed'").run(batchId);
+  if (info.changes) setBatchStatus(batchId, "running");
+  return Number(info.changes || 0);
+}
+
+/** After a restart: items that were mid-analysis go back to pending; returns the runs to resume. */
+function interruptedBatches() {
+  db.prepare("UPDATE batch_items SET status = 'pending' WHERE status = 'running'").run();
+  return db
+    .prepare(
+      `SELECT b.id, b.weights_json FROM batches b
+       WHERE b.status = 'running' OR EXISTS (SELECT 1 FROM batch_items i WHERE i.batch_id = b.id AND i.status = 'pending')`
+    )
+    .all()
+    .map((b) => ({ id: b.id, weights: b.weights_json ? JSON.parse(b.weights_json) : null }));
+}
+
 function updateBatchItem(id, fields) {
   const sets = [];
   const values = [];
@@ -569,7 +626,7 @@ function listBatches(limit = 20) {
 module.exports = {
   db, saveAnalysis, getAnalysisById, listAnalyses, findSimilar, saveFingerprint, saveProfile, hasProfile, compareBatchPairs,
   listRubrics, saveRubric, deleteRubric, getRubric,
-  createBatch, nextPendingItem, updateBatchItem, setBatchStatus, getBatch, listBatches,
-  getHttpCache, setHttpCache, saveCodeChunks, getCodeChunks, saveChatMessage, updateChatMessageAi, getChatMessages,
+  createBatch, nextPendingItem, claimNextItem, addBatchItems, requeueFailedItems, interruptedBatches, updateBatchItem, setBatchStatus, getBatch, listBatches,
+  getHttpCache, setHttpCache, saveCodeChunks, getCodeChunks, setChunkEmbeddings, saveChatMessage, updateChatMessageAi, getChatMessages, clearChatMessages,
   getVivaFocusCache, setVivaFocusCache,
 };
