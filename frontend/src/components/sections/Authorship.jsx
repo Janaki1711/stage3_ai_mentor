@@ -42,11 +42,11 @@ export default function Authorship({ data }) {
         <div style={{ height: 220 }}>
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={a.timeline.points} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e8ecf3" vertical={false} />
+              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
               <XAxis dataKey="date" {...chartAxis} tickLine={false} minTickGap={40} />
               <YAxis {...chartAxis} tickLine={false} axisLine={false} allowDecimals={false} />
               <Tooltip {...chartTooltip} />
-              <Area isAnimationActive={false} type="monotone" dataKey="commits" stroke="#2457d6" fill="#2457d6" fillOpacity={0.15} strokeWidth={2} />
+              <Area isAnimationActive={false} type="monotone" dataKey="commits" stroke="#2563eb" fill="#2563eb" fillOpacity={0.15} strokeWidth={2} />
             </AreaChart>
           </ResponsiveContainer>
         </div>

@@ -2,7 +2,12 @@ async function request(url, options) {
   const res = await fetch(url, options);
   const isJson = (res.headers.get("content-type") || "").includes("application/json");
   const data = isJson ? await res.json() : null;
-  if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
+  if (!res.ok) {
+    if (res.status === 404 && !(data && data.error) && /^\/api\/(gemini|analyze\/[^/]+\/questions)/.test(url)) {
+      throw new Error("The backend running on port 4000 is an older version without the Gemini feature. Stop it and start the backend from this project (stage3_ai_mentor/backend: npm start).");
+    }
+    throw new Error((data && data.error) || `Request failed (${res.status})`);
+  }
   return data;
 }
 
@@ -118,3 +123,41 @@ export async function tailorVivaStream(id, { refresh = false } = {}, { onMeta, o
     else if (ev.type === "question" && onQuestion && ev.question) onQuestion(ev.question, ev.index);
   });
 }
+
+// ---------------------------------------------------------------------------
+// Gemini (bring-your-own-key) question generator
+// ---------------------------------------------------------------------------
+function geminiHeaders(key) {
+  const h = { "Content-Type": "application/json" };
+  if (key) h["X-Gemini-Key"] = key;
+  return h;
+}
+
+export const fetchGeminiStatus = () => request("/api/gemini/status");
+
+export const checkGeminiKey = (key) =>
+  request("/api/gemini/check", { method: "POST", headers: geminiHeaders(key), body: "{}" });
+
+export const fetchLatestQuestions = (id) => request(`/api/analyze/${id}/questions/latest`);
+
+export const fetchQuestionPrompt = (id, options) =>
+  request(`/api/analyze/${id}/questions/prompt`, {
+    method: "POST",
+    headers: geminiHeaders(),
+    body: JSON.stringify({ options }),
+  });
+
+export const generateGeminiQuestions = (id, { options, refresh = false, key, signal }) =>
+  request(`/api/analyze/${id}/questions/generate`, {
+    method: "POST",
+    headers: geminiHeaders(key),
+    body: JSON.stringify({ options, refresh }),
+    signal,
+  });
+
+export const importGeminiQuestions = (id, { options, text }) =>
+  request(`/api/analyze/${id}/questions/import`, {
+    method: "POST",
+    headers: geminiHeaders(),
+    body: JSON.stringify({ options, text }),
+  });

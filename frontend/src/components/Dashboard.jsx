@@ -14,6 +14,7 @@ import { Security, Dependencies } from "./sections/Security";
 import { Testing, Hygiene } from "./sections/Hygiene";
 import Repository from "./sections/Repository";
 import { Provenance, ArchiveMatch, Churn, Granularity, Viva } from "./sections/Integrity";
+import GeminiQuestions from "./sections/GeminiQuestions";
 
 const NAV = [
   ["sec-onboarding", "Onboarding"],
@@ -26,6 +27,7 @@ const NAV = [
   ["sec-archive", "Archive"],
   ["sec-originality", "Originality"],
   ["sec-viva", "Viva sheet"],
+  ["sec-gemini", "AI questions"],
   ["sec-quality", "Code quality"],
   ["sec-robustness", "Robustness"],
   ["sec-testing", "Testing"],
@@ -130,7 +132,7 @@ function PlagiarismVerdict({ data }) {
   );
 }
 
-export default function Dashboard({ data, onReanalyze, busy }) {
+export default function Dashboard({ data, onReanalyze, busy, geminiKey, onOpenAiSettings }) {
   const { repo, summary, provenance } = data;
   const legacy = !data.analysisVersion || data.analysisVersion < CURRENT_VERSION;
   const [collapse, setCollapse] = useState({ version: 0, openAll: true });
@@ -202,6 +204,7 @@ export default function Dashboard({ data, onReanalyze, busy }) {
           <ArchiveMatch data={data} />
           <Originality data={data} />
           <Viva data={data} />
+          <GeminiQuestions data={data} geminiKey={geminiKey} onOpenSettings={onOpenAiSettings} />
           <Quality data={data} />
           <Robustness data={data} />
           <Testing data={data} />

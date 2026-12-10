@@ -15,7 +15,7 @@ export default function ScoreGauge({ score, grade }) {
   return (
     <div className="score-gauge">
       <svg width="140" height="140" viewBox="0 0 140 140" role="img" aria-label={`Overall score ${score} out of 100, grade ${grade}`}>
-        <circle cx="70" cy="70" r={radius} fill="none" stroke="#e8ecf3" strokeWidth="11" />
+        <circle cx="70" cy="70" r={radius} fill="none" stroke="#e2e8f0" strokeWidth="11" />
         <circle
           cx="70"
           cy="70"

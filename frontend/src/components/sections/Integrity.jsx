@@ -252,7 +252,7 @@ export function Churn({ data }) {
           <div style={{ height: 240 }}>
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={c.points} stackOffset="sign" margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e8ecf3" vertical={false} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
                 <XAxis dataKey="date" {...chartAxis} tickLine={false} minTickGap={40} />
                 <YAxis {...chartAxis} tickLine={false} axisLine={false} />
                 <Tooltip {...chartTooltip} formatter={(v, n) => [Math.abs(v), n === "removed" ? "Deleted" : "Added"]} />
@@ -312,11 +312,11 @@ export function Granularity({ data }) {
           <div style={{ height: 220 }}>
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={g.sizeDistribution} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e8ecf3" vertical={false} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
                 <XAxis dataKey="bucket" {...chartAxis} tickLine={false} />
                 <YAxis {...chartAxis} tickLine={false} axisLine={false} allowDecimals={false} />
-                <Tooltip {...chartTooltip} cursor={{ fill: "#f1f4fa" }} />
-                <Bar dataKey="count" name="Commits" fill="#2457d6" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                <Tooltip {...chartTooltip} cursor={{ fill: "#f1f5f9" }} />
+                <Bar dataKey="count" name="Commits" fill="#2563eb" radius={[4, 4, 0, 0]} isAnimationActive={false} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -512,6 +512,15 @@ export function Viva({ data }) {
               defaultOpen
               badge={<Badge tone={effectiveFocus === "ai" || v.aiModel ? "info" : "success"}>{activeSourceLabel}</Badge>}
             >
+              <div className="notice notice-info" style={{ marginBottom: 12 }}>
+                <span>
+                  These questions are built from templates filled with names from the analysis, so several will read alike across projects. For questions
+                  written from this repository&apos;s actual code, each tied to a quoted line, use the Gemini generator.
+                </span>
+                <a className="btn btn-sm" href="#sec-gemini" style={{ textDecoration: "none", color: "#fff", flexShrink: 0 }}>
+                  AI questions →
+                </a>
+              </div>
               {data.id && (
                 <div className="chips" style={{ marginBottom: 12, alignItems: "center" }}>
                   {VIVA_FOCUS_MODES.map((m) => (

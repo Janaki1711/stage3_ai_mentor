@@ -232,15 +232,19 @@ function extractDistinctiveCapabilities(ctx) {
   const corpus = `${(ctx.stack || []).join(" ")} ${(ctx.topExternal || []).join(" ")} ${ctx.readmeText || ""} ${chunkText}`.toLowerCase();
 
   const caps = [];
-  const check = (id, re, label, focusHint) => {
-    if (re.test(corpus)) caps.push({ id, label, focusHint });
+  // minTerms: how many DIFFERENT matching words are needed, so one loose word (e.g. "slot") cannot trigger a capability.
+  const check = (id, re, label, focusHint, minTerms = 1) => {
+    const g = new RegExp(re.source, "gi");
+    const terms = new Set((corpus.match(g) || []).map((t) => t.toLowerCase()));
+    if (terms.size >= minTerms) caps.push({ id, label, focusHint });
   };
   check("visual_workflow", /@xyflow\/react|reactflow|workflowbuilder|normalizeedges|canvas.*node/i, "visual node/workflow builder", "visual node graph & workflow execution");
   check("pdf_pipeline", /\b(?:pymupdf|fitz|pdfplumber|pypdf|pdf_service|parse_pdf|pdfupload)\b/i, "PDF parsing & document upload", "PDF text extraction & upload safety");
   check("packet_capture", /\b(?:af_packet|scapy|dpkt|pyshark|pcap|packet_capture|sniff)\b/i, "raw network packet capture", "live packet capture & decoding");
   check("realtime_ws", /\b(?:websocket|socket\.io|@app\.websocket|ws:\/\/)\b/i, "real-time WebSocket streaming", "WebSocket streaming & backpressure");
-  check("llm_rag", /\b(?:langchain|langgraph|litellm|openai|anthropic|ollama|embeddings?|chromadb|qdrant|vector|whisper|podcast)\b/i, "AI / LLM / RAG processing", "AI pipeline, prompts, and long-running jobs");
-  check("scheduling_booking", /\b(?:availability|appointment|booking|consultation|calendar|slot)\b/i, "scheduling & booking flow", "availability lookup & booking consistency");
+  // Only real AI libraries/APIs count: plain words like "vector" (C++ std::vector) or "embedding" are not evidence of an LLM pipeline.
+  check("llm_rag", /\b(?:langchain|langgraph|litellm|openai|anthropic|ollama|chromadb|qdrant|pinecone|faiss|sentence[_-]transformers|google[._-]generativeai|whisper)\b/i, "AI / LLM / RAG processing", "AI pipeline, prompts, and long-running jobs");
+  check("scheduling_booking", /\b(?:availability|appointments?|bookings?|reservations?|consultations?|calendar)\b/i, "booking & reservation flow", "availability lookup & booking consistency", 2);
   check("geospatial_3d", /\b(?:three\.?js|webgl|leaflet|mapbox|planetary|traversal|cockpit|terrain|geospatial|heightmap)\b/i, "interactive map / 3D viewport", "coordinate sync & rendering performance");
   check("credentials_auth", /\b(?:credentialsservice|jwt|oauth|supabase\.auth|rbac|session)\b/i, "authentication & credential management", "access control & secret isolation");
   return caps;
@@ -564,10 +568,10 @@ function buildCapabilityQuestion(cap, ctx) {
       expected: "Should describe chunking/context limits, async processing, grounding rules, and fallback behavior if the model fails.",
     }),
     scheduling_booking: () => ({
-      topic: "Booking & Slots",
-      focusArea: ref("availability booking appointment slot schedule consultation", "Booking flow"),
-      question: "How does your availability search and appointment booking flow prevent double-booking or stale time slots when multiple users browse at once?",
-      expected: "Should explain slot computation, validation on book/save, and how UI state stays synced with stored bookings.",
+      topic: "Booking Flow",
+      focusArea: ref("availability booking reservation appointment schedule", "Booking flow"),
+      question: "How does your booking flow stop two users from reserving the same item (seat, slot or room) at the same moment, and what is left in storage if a booking fails halfway?",
+      expected: "Should explain the availability check, how the booking is saved, and how failures or concurrent requests are handled.",
     }),
     geospatial_3d: () => ({
       topic: "Viewport & Coords",
@@ -1634,4 +1638,4 @@ async function buildVivaSheet(git, functions, opts = {}) {
   };
 }
 
-module.exports = { buildVivaSheet, generateFocusedViva, refreshProjectViva, streamFocusedVivaAi };
+module.exports = { buildVivaSheet, generateFocusedViva, refreshProjectViva, streamFocusedVivaAi, buildProjectContextFromSaved };

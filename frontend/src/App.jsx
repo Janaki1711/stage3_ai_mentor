@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import Dashboard from "./components/Dashboard";
 import History from "./components/History";
 import RubricEditor from "./components/RubricEditor";
 import BatchView from "./components/BatchView";
+import AiSettings from "./components/AiSettings";
+import { getGeminiKey, setGeminiKey as storeGeminiKey } from "./geminiKey";
 import { analyzeRepo, fetchHistory, fetchAnalysisById, fetchRubrics } from "./api";
 import "./App.css";
 
@@ -16,6 +18,14 @@ export default function App() {
   const [weights, setWeights] = useState(null);
   const [rubricId, setRubricId] = useState("default");
   const [showRubric, setShowRubric] = useState(false);
+  const [geminiKey, setGeminiKey] = useState(getGeminiKey);
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
+  const closeAiSettings = useCallback(() => setAiSettingsOpen(false), []);
+
+  function saveGeminiKey(key) {
+    storeGeminiKey(key);
+    setGeminiKey(key || "");
+  }
 
   useEffect(() => {
     refreshHistory();
@@ -66,35 +76,85 @@ export default function App() {
     }
   }
 
+  const crumbLabel = tab === "single" ? "Single repository" : "Whole class";
+
   return (
-    <>
-      <header className="topbar">
-        <div className="topbar-inner">
-          <div className="brand-mark" aria-hidden="true">
+    <div className="shell">
+      <aside className="app-sidebar">
+        <div className="sidebar-brand">
+          <div className="logo" aria-hidden="true">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
               <polyline points="16 18 22 12 16 6" />
               <polyline points="8 6 2 12 8 18" />
             </svg>
           </div>
           <div>
-            <div className="brand-title">GitHub Code Analyzer</div>
-            <div className="brand-sub">Student submission evaluation for faculty</div>
+            <div className="brand-title">
+              Code<em>Analyzer</em>
+            </div>
+            <div className="brand-sub">Student submission evaluation</div>
           </div>
-          <nav className="tabs">
-            <button type="button" className={tab === "single" ? "tab active" : "tab"} onClick={() => setTab("single")}>
-              Single repository
-            </button>
-            <button type="button" className={tab === "batch" ? "tab active" : "tab"} onClick={() => setTab("batch")}>
-              Whole class
-            </button>
-          </nav>
         </div>
-      </header>
+
+        <div className="nav-label">Evaluate</div>
+        <nav className="nav">
+          <button type="button" className={tab === "single" ? "navbtn active" : "navbtn"} onClick={() => setTab("single")}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            Single repository
+          </button>
+          <button type="button" className={tab === "batch" ? "navbtn active" : "navbtn"} onClick={() => setTab("batch")}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+              <circle cx="9" cy="7" r="4" />
+              <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+            </svg>
+            Whole class
+          </button>
+        </nav>
+
+        <div className="nav-label">AI</div>
+        <nav className="nav">
+          <button type="button" className={aiSettingsOpen ? "navbtn active" : "navbtn"} onClick={() => setAiSettingsOpen(true)}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
+              <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z" />
+            </svg>
+            <span className="navbtn-label">AI settings</span>
+            <span className={`nav-dot ${geminiKey ? "nav-dot-on" : ""}`} title={geminiKey ? "Gemini key connected" : "No Gemini key"} />
+          </button>
+        </nav>
+
+        <div className="nav-label">Recent analyses</div>
+        <History items={history} onSelect={openAnalysis} />
+
+        <div className="sidebar-foot">Stage 3 · Implementation &amp; Integration</div>
+      </aside>
+
+      <div className="shell-main">
+        <header className="topbar">
+          <div className="crumb">
+            <span>Code Analyzer</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polyline points="9 18 15 12 9 6" />
+            </svg>
+            <strong>{crumbLabel}</strong>
+          </div>
+          {result && result.repo && tab === "single" && (
+            <span className="topbar-chip">
+              {result.repo.owner}/{result.repo.name}
+            </span>
+          )}
+        </header>
 
       <div className="app">
         {tab === "single" ? (
           <>
             <div className="search-card">
+              <span className="hero-eyebrow">Stage 3 · Code review</span>
               <h1>Evaluate a submission</h1>
               <p>Paste a student's public GitHub repository link to generate a full evaluation report.</p>
               <form className="analyze-form" onSubmit={handleSubmit}>
@@ -134,15 +194,18 @@ export default function App() {
             <div className="main-layout">
               <main className="main-content">
                 {result ? (
-                  <Dashboard key={result.id || (result.repo && result.repo.url) || "report"} data={result} onReanalyze={runAnalysis} busy={loading} />
+                  <Dashboard
+                    key={result.id || (result.repo && result.repo.url) || "report"}
+                    data={result}
+                    onReanalyze={runAnalysis}
+                    busy={loading}
+                    geminiKey={geminiKey}
+                    onOpenAiSettings={() => setAiSettingsOpen(true)}
+                  />
                 ) : (
                   !loading && <div className="empty-state">The evaluation report will appear here.</div>
                 )}
               </main>
-              <aside className="sidebar">
-                <h3>Recent analyses</h3>
-                <History items={history} onSelect={openAnalysis} />
-              </aside>
             </div>
           </>
         ) : (
@@ -155,7 +218,9 @@ export default function App() {
             <BatchView weights={weights} rubricId={rubricId} onOpenAnalysis={openAnalysis} />
           </>
         )}
+        </div>
       </div>
-    </>
+      {aiSettingsOpen && <AiSettings currentKey={geminiKey} onSave={saveGeminiKey} onClose={closeAiSettings} />}
+    </div>
   );
 }

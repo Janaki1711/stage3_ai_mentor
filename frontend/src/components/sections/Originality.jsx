@@ -8,7 +8,7 @@ const factorTone = (score) => (score >= 60 ? "danger" : score >= 30 ? "warning" 
 // Student-authored work in blue, everything that is not the student's own in
 // warm or grey tones, so the chart reads at a glance.
 const COMPOSITION_COLORS = {
-  effective: "#2457d6",
+  effective: "#2563eb",
   tests: "#0e9f8e",
   markup: "#3aa0e8",
   scripts: "#8b5cf6",
@@ -65,10 +65,10 @@ export default function Originality({ data }) {
           <div style={{ height: Math.max(200, composition.length * 34 + 30) }}>
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={composition} layout="vertical" margin={{ top: 4, right: 16, left: 10, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e8ecf3" horizontal={false} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
                 <XAxis type="number" {...chartAxis} tickLine={false} axisLine={false} />
                 <YAxis type="category" dataKey="label" {...chartAxis} tickLine={false} axisLine={false} width={150} />
-                <Tooltip {...chartTooltip} cursor={{ fill: "#f1f4fa" }} formatter={(v, n, p) => [`${v.toLocaleString()} lines in ${p.payload.files} file(s)`, "Code lines"]} />
+                <Tooltip {...chartTooltip} cursor={{ fill: "#f1f5f9" }} formatter={(v, n, p) => [`${v.toLocaleString()} lines in ${p.payload.files} file(s)`, "Code lines"]} />
                 <Bar isAnimationActive={false} dataKey="lines" radius={[0, 4, 4, 0]}>
                   {composition.map((c) => (
                     <Cell key={c.key} fill={COMPOSITION_COLORS[c.key] || "#8792a5"} />

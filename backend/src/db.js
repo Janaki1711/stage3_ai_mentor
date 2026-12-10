@@ -35,7 +35,7 @@ function openDatabase(dbPath) {
   }
 }
 
-const dbPath = path.join(__dirname, "..", "data.sqlite");
+const dbPath = process.env.DB_PATH || path.join(__dirname, "..", "data.sqlite");
 const db = openDatabase(dbPath);
 
 db.exec(`

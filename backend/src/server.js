@@ -28,12 +28,15 @@ const { buildVivaSheet, generateFocusedViva, refreshProjectViva, streamFocusedVi
 const { computeScores } = require("./scoring");
 const { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity, fetchRepoLanguages, fetchForkContribution, forkProvenance } = require("./github");
 const { extractCodeChunks } = require("./chunker");
+const { extractCodeFacts } = require("./codeFacts");
 const { indexChunkEmbeddings, warmRagModels } = require("./rag");
 const { buildOnboardingReport } = require("./onboarding");
 const { checkOllamaStatus, warmOllamaModel } = require("./llm");
 const { answerRepoQuestion, streamAiExplanation } = require("./chat");
 const { BUILT_IN, DEFAULT_WEIGHTS, validateRubric, normalizeWeights } = require("./rubric");
 const { parseRoster } = require("./roster");
+const { AI_STUDIO_KEY_URL, resolveGeminiKey, checkGeminiKey, modelCascade } = require("./gemini");
+const { CATEGORIES: QUESTION_CATEGORIES, normalizeOptions, optionsKey, buildQuestionPrompt, generateQuestions, importQuestions } = require("./geminiQuestions");
 const store = require("./db");
 
 const app = express();
@@ -268,6 +271,13 @@ async function executeAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
       fnStats: internals.functionStats,
       readmeFile: architecture.readme && architecture.readme.file,
     });
+    // Exact endpoint/class counts from the full files (chunks are clipped), used as the answer key for code-fact questions.
+    let codeFacts = null;
+    try {
+      codeFacts = extractCodeFacts(tempDir, internals.fileRecords);
+    } catch (err) {
+      console.error("code facts scan failed:", err.message);
+    }
     const githubLanguages = await languagesPromise;
     analysis.languages.github = githubLanguages && githubLanguages.map((l) => ({ ...l, color: colorFor(l.language) }));
 
@@ -386,6 +396,7 @@ async function executeAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
       archive,
       viva,
       onboarding,
+      codeFacts,
       chunksIndexed: embeddedChunks.length,
     };
 
@@ -753,6 +764,100 @@ app.post("/api/analyze/:id/viva/focus", async (req, res) => {
     if (err.status) return res.status(err.status).json({ error: err.message });
     console.error("viva focus failed", err);
     res.status(500).json({ error: err.message || "Failed to generate focused viva questions." });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Gemini (bring-your-own-key) code-grounded question generator
+// ---------------------------------------------------------------------------
+const GEMINI_LATEST_KEY = "gemini:latest";
+
+app.get("/api/gemini/status", (req, res) => {
+  res.json({
+    serverKey: Boolean(process.env.GEMINI_API_KEY),
+    keyUrl: AI_STUDIO_KEY_URL,
+    models: modelCascade(),
+    categories: Object.entries(QUESTION_CATEGORIES).map(([id, description]) => ({ id, description })),
+  });
+});
+
+app.post("/api/gemini/check", async (req, res) => {
+  const resolved = resolveGeminiKey(req);
+  if (!resolved) return res.status(400).json({ ok: false, reason: "That does not look like a Gemini API key (they start with \"AIza\")." });
+  res.json({ ...(await checkGeminiKey(resolved.key)), keySource: resolved.source });
+});
+
+function loadAnalysisWithChunks(req, res) {
+  const row = store.getAnalysisById(req.params.id);
+  if (!row) {
+    res.status(404).json({ error: "Analysis not found." });
+    return null;
+  }
+  const chunks = store.getCodeChunks(row.id) || [];
+  if (!chunks.length) {
+    res.status(409).json({ error: "This report has no stored source code. Click Re-analyze to index the code first." });
+    return null;
+  }
+  return { row, chunks };
+}
+
+app.get("/api/analyze/:id/questions/latest", (req, res) => {
+  const row = store.getAnalysisById(req.params.id);
+  if (!row) return res.status(404).json({ error: "Analysis not found." });
+  res.json(store.getVivaFocusCache(row.id, GEMINI_LATEST_KEY) || null);
+});
+
+app.post("/api/analyze/:id/questions/prompt", (req, res) => {
+  const loaded = loadAnalysisWithChunks(req, res);
+  if (!loaded) return;
+  const built = buildQuestionPrompt(loaded.row.result, loaded.chunks, (req.body || {}).options);
+  res.json({ prompt: built.fullText, stats: built.stats, options: built.options });
+});
+
+app.post("/api/analyze/:id/questions/generate", async (req, res) => {
+  const loaded = loadAnalysisWithChunks(req, res);
+  if (!loaded) return;
+  const { options: rawOptions, refresh = false } = req.body || {};
+  const options = normalizeOptions(rawOptions);
+  const cacheKey = optionsKey(options);
+  if (!refresh) {
+    const cached = store.getVivaFocusCache(loaded.row.id, cacheKey);
+    if (cached && Array.isArray(cached.questions) && cached.questions.length) {
+      store.setVivaFocusCache(loaded.row.id, GEMINI_LATEST_KEY, cached);
+      return res.json({ ...cached, cached: true });
+    }
+  }
+  const resolved = resolveGeminiKey(req);
+  if (!resolved) {
+    return res.status(401).json({ error: "Add your Gemini API key in AI settings (free from Google AI Studio), or use Copy prompt.", needsKey: true });
+  }
+  const ac = new AbortController();
+  res.on("close", () => {
+    if (!res.writableEnded) ac.abort();
+  });
+  try {
+    const out = await generateQuestions({ result: loaded.row.result, chunks: loaded.chunks, options, key: resolved.key, signal: ac.signal });
+    if (!out.questions.length) return res.status(502).json({ error: "Gemini returned no usable questions. Try again or change the settings." });
+    store.setVivaFocusCache(loaded.row.id, cacheKey, out);
+    store.setVivaFocusCache(loaded.row.id, GEMINI_LATEST_KEY, out);
+    res.json({ ...out, cached: false });
+  } catch (err) {
+    if (ac.signal.aborted) return;
+    console.error("gemini question generation failed:", err.message);
+    res.status(err.status || 500).json({ error: err.message || "Gemini request failed.", needsKey: Boolean(err.needsKey) });
+  }
+});
+
+app.post("/api/analyze/:id/questions/import", (req, res) => {
+  const loaded = loadAnalysisWithChunks(req, res);
+  if (!loaded) return;
+  const { options, text } = req.body || {};
+  try {
+    const out = importQuestions({ result: loaded.row.result, chunks: loaded.chunks, options, text });
+    store.setVivaFocusCache(loaded.row.id, GEMINI_LATEST_KEY, out);
+    res.json(out);
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 

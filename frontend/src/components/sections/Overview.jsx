@@ -25,7 +25,7 @@ export default function Overview({ data }) {
               <PolarGrid stroke="#dfe5ee" />
               <PolarAngleAxis dataKey="subject" tick={{ fill: "#536074", fontSize: 11 }} />
               <PolarRadiusAxis angle={90} domain={[0, 100]} tick={false} axisLine={false} />
-              <Radar dataKey="score" stroke="#2457d6" fill="#2457d6" fillOpacity={0.18} strokeWidth={2} isAnimationActive={false} />
+              <Radar dataKey="score" stroke="#2563eb" fill="#2563eb" fillOpacity={0.18} strokeWidth={2} isAnimationActive={false} />
             </RadarChart>
           </ResponsiveContainer>
         </div>

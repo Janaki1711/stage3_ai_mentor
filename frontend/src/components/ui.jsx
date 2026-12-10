@@ -197,7 +197,7 @@ export function DataTable({ columns, rows, empty = "Nothing to show.", limit = 5
   );
 }
 
-export const chartColors = ["#2457d6", "#0e9f8e", "#e08a1e", "#8b5cf6", "#d6456b", "#3aa0e8", "#7cb342", "#5b6678"];
+export const chartColors = ["#2563eb", "#0e9f8e", "#e08a1e", "#8b5cf6", "#d6456b", "#3aa0e8", "#7cb342", "#5b6678"];
 export const chartAxis = { stroke: "#8792a5", fontSize: 12 };
 export const chartTooltip = {
   contentStyle: { background: "#fff", border: "1px solid #e3e8ef", borderRadius: 8, boxShadow: "0 4px 14px rgba(20,30,55,0.08)", fontSize: 12 },

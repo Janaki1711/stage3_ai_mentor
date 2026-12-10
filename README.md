@@ -55,6 +55,39 @@ All results appear in the dashboard, grouped into sections:
 - **Code hygiene** - TODO/FIXME/HACK density, naming-convention consistency, and a **dead code index** covering unused exports, functions and imports (large blocks of unused imports usually arrive with a pasted template)
 - **Repository health** - license, README, CI, commit activity, contributors, branches, pull requests, last push
 
+## AI question generator (Gemini, your own key)
+
+The **AI questions** section sends the analyzed repository to Google Gemini and gets back viva questions with an answer key. The questions are about the project as a whole, not single lines of code:
+
+- **Repository structure**: which folder or file holds which part of the project, and where it starts.
+- **Key files and functions**: what the important files and functions do, and which one handles a feature or route.
+- **Database**: the tables, how they relate, and which queries the code runs on them. Projects without a database get questions about where their data is kept instead.
+- **Requirements and design**: how the code implements a feature of the project from start to finish (page → route → function → table).
+
+By default you get 6 questions: 3 MCQ (structure, key files and functions, database) and 3 descriptive (key files and functions, database, requirements and design). The section shows this plan before you generate. You can change the number, the type, the difficulty, and add extra areas (core logic, error handling, security, testing).
+
+The prompt contains:
+
+- **Repository structure**: every folder with its files, and for each key file the functions and classes it defines, its HTTP routes and the tables it queries.
+- **Verified facts** measured by the analyzer: languages, file, line and function counts, every HTTP endpoint (Express, Flask/FastAPI, Django, Spring, Crow, cpp-httplib, Go, ASP.NET), every class, the **database tables** (SQL `CREATE TABLE`, Prisma, SQLAlchemy, Django, Mongoose, Sequelize, Knex, JPA, Firestore) and the **queries** on each table (SQL strings and Supabase/Knex-style `.table("x").select()` calls), imported packages, tests and git history. Reports analyzed before this feature have only partial counts; click **Re-analyze** for exact ones.
+- **The README**, as the project's requirements, and code excerpts so Gemini understands what each part does.
+
+Two ways to use it:
+
+1. **With an API key**: click **AI settings** in the sidebar, then **Get a free API key** (opens [Google AI Studio](https://aistudio.google.com/apikey)), paste the key and click **Test & save**. Then click **Generate with Gemini**. The key is kept in your browser only and sent with each request in the `X-Gemini-Key` header; the backend does not store it. Token usage is shown per run and in total in AI settings. Running the same settings again shows the saved set without spending tokens; **Regenerate** makes a new one.
+2. **Without a key**: click **Copy prompt & open AI Studio**, paste the prompt into AI Studio, run it, and paste Gemini's reply into **Paste reply**. The reply is checked the same way.
+
+Every reply is checked on the server:
+
+- **Repo-specific check.** Each question (or its options) must name something that exists in this repository: a folder, file, function, class, route, table or distinctive identifier. Questions that would fit any project ("What problem does it solve?", "How did you test it?") are rejected.
+- **Level check.** Questions about single lines (code pasted into the question, "on line 54", "what is the value of…") are rejected as too detailed.
+- **Source check.** Each question names the file, function, table or route it is based on. The server confirms it exists and shows it as *Based on*; if it does not exist, the question is marked *Source not found in repository*.
+- When a slot of the plan is left empty after these checks, one follow-up request asks Gemini for just those questions. Broken MCQs (missing options, bad answer index) and duplicates are dropped. Results can be downloaded as Markdown.
+
+Optional environment variables: `GEMINI_API_KEY` (a server-wide key used when the browser sends none) and `GEMINI_MODEL` (comma-separated model list; default `gemini-3.5-flash,gemini-3.6-flash,gemini-3.8-flash,gemini-flash-latest`, tried in order when a model is overloaded or out of quota).
+
+Free-tier keys have per-minute and per-day limits, and Google may use free-tier prompts to improve its products. Use a paid key, or skip this feature, for code that must stay private.
+
 ## Grading a whole class
 
 **Whole class** takes a CSV of student repository links and analyzes them one after another:

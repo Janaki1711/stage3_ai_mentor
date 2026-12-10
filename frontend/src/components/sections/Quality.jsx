@@ -10,7 +10,7 @@ const functionColumns = [
   { key: "nesting", label: "Nesting", num: true },
 ];
 
-const FALLBACK_COLORS = ["#2457d6", "#0e9f8e", "#e08a1e", "#8b5cf6", "#d6456b", "#3aa0e8", "#7cb342", "#5b6678"];
+const FALLBACK_COLORS = ["#2563eb", "#0e9f8e", "#e08a1e", "#8b5cf6", "#d6456b", "#3aa0e8", "#7cb342", "#5b6678"];
 
 function LanguageBar({ items, title, note }) {
   const shown = items.filter((l) => l.percent >= 0.05);
@@ -78,11 +78,11 @@ export default function Quality({ data }) {
           <div style={{ height: 230 }}>
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={codeByLanguage} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e8ecf3" vertical={false} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
                 <XAxis dataKey="name" {...chartAxis} tickLine={false} />
                 <YAxis {...chartAxis} tickLine={false} axisLine={false} />
-                <Tooltip {...chartTooltip} cursor={{ fill: "#f1f4fa" }} />
-                <Bar isAnimationActive={false} dataKey="lines" name="Code lines" fill="#2457d6" radius={[4, 4, 0, 0]} />
+                <Tooltip {...chartTooltip} cursor={{ fill: "#f1f5f9" }} />
+                <Bar isAnimationActive={false} dataKey="lines" name="Code lines" fill="#2563eb" radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -94,10 +94,10 @@ export default function Quality({ data }) {
           <div style={{ height: 220 }}>
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={fn.lengthDistribution} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e8ecf3" vertical={false} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
                 <XAxis dataKey="bucket" {...chartAxis} tickLine={false} />
                 <YAxis {...chartAxis} tickLine={false} axisLine={false} allowDecimals={false} />
-                <Tooltip {...chartTooltip} cursor={{ fill: "#f1f4fa" }} />
+                <Tooltip {...chartTooltip} cursor={{ fill: "#f1f5f9" }} />
                 <Bar isAnimationActive={false} dataKey="count" name="Functions" fill="#0e9f8e" radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
