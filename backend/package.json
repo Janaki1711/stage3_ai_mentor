@@ -9,9 +9,12 @@
     "dev": "node --watch src/server.js"
   },
   "dependencies": {
-    "better-sqlite3": "^11.3.0",
+    "@huggingface/transformers": "^4.3.2",
     "cors": "^2.8.5",
     "express": "^4.21.0",
     "simple-git": "^3.27.0"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^11.3.0"
   }
 }

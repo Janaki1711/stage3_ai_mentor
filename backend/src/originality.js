@@ -89,6 +89,7 @@ function classifyFiles(fileRecords, templates, singleTouchFiles) {
     docs: bucket(),
     data: bucket(),
   };
+  let programHidden = 0;
   const boilerplateSet = new Set();
   const samples = [];
   const add = (key, f) => {
@@ -102,9 +103,8 @@ function classifyFiles(fileRecords, templates, singleTouchFiles) {
 
     if (cat === "generated" || cat === "vendored") {
       boilerplateSet.add(f.path);
-      // Only program code inflates a student's line count; a vendored
-      // stylesheet or generated JSON is reported but does not dilute it.
-      if (f.type === "programming") add(cat, f);
+      add(cat, f);
+      if (f.type === "programming") programHidden += f.codeLines;
       continue;
     }
     if (cat === "source" && isTemplate) {
@@ -122,6 +122,7 @@ function classifyFiles(fileRecords, templates, singleTouchFiles) {
 
   return {
     parts,
+    programHidden,
     boilerplateSet,
     boilerplateSamples: samples,
     untouchedFiles: untouchedRecords.length,
@@ -130,7 +131,23 @@ function classifyFiles(fileRecords, templates, singleTouchFiles) {
   };
 }
 
-function analyzeOriginality({ allRel, fileRecords, fingerprintsByFile, singleTouchFiles, repoUrl, store }) {
+const { buildPlagiarismProfile, summarizeProfile } = require("./plagiarism");
+
+function analyzeOriginality({
+  rootDir,
+  allRel,
+  fileRecords,
+  fingerprintsByFile,
+  singleTouchFiles,
+  repoUrl,
+  store,
+  importsByFile,
+  dependencies,
+  fnStats,
+  naming,
+  authorship,
+  referenceFiles,
+}) {
   const templates = detectTemplates(allRel);
   const breakdown = classifyFiles(fileRecords, templates, singleTouchFiles);
 
@@ -144,10 +161,25 @@ function analyzeOriginality({ allRel, fileRecords, fingerprintsByFile, singleTou
   }
   const fingerprint = { exact: [...exact], structural: [...structural] };
 
+  const profile = buildPlagiarismProfile({
+    rootDir,
+    allRel,
+    fileRecords,
+    boilerplateSet: breakdown.boilerplateSet,
+    importsByFile: importsByFile || new Map(),
+    dependencies,
+    fnStats: fnStats || [],
+    naming,
+    authorship,
+    referenceFiles: referenceFiles || [],
+    exactHashes: fingerprint.exact,
+    structuralHashes: fingerprint.structural,
+  });
+
   let similar = [];
-  if (store && fingerprint.exact.length + fingerprint.structural.length >= 20) {
+  if (store && (fingerprint.exact.length + fingerprint.structural.length >= 20 || (profile.astStream && profile.astStream.length >= 25))) {
     try {
-      similar = store.findSimilar(fingerprint, repoUrl);
+      similar = store.findSimilar(fingerprint, repoUrl, profile);
     } catch {
       similar = [];
     }
@@ -156,7 +188,7 @@ function analyzeOriginality({ allRel, fileRecords, fingerprintsByFile, singleTou
   const p = breakdown.parts;
   // Share of program code that the student wrote, against everything that
   // could have been copied in instead (templates, vendored and generated code).
-  const programTotal = p.effective.lines + p.scaffold.lines + p.vendored.lines + p.generated.lines;
+  const programTotal = p.effective.lines + p.scaffold.lines + breakdown.programHidden;
 
   return {
     templates: templates.map((t) => ({ name: t.name, confidence: t.confidence })),
@@ -187,8 +219,10 @@ function analyzeOriginality({ allRel, fileRecords, fingerprintsByFile, singleTou
     untouchedSamples: breakdown.untouchedSamples,
     fingerprintBlocks: fingerprint.exact.length,
     structuralBlocks: fingerprint.structural.length,
+    factorSummary: summarizeProfile(profile),
     similarSubmissions: similar,
     fingerprint,
+    profile,
     boilerplateSetPaths: [...breakdown.boilerplateSet],
   };
 }

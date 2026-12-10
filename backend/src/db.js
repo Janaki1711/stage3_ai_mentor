@@ -1,10 +1,42 @@
 const path = require("path");
-const Database = require("better-sqlite3");
+const { compareProfiles } = require("./plagiarism");
+
+/**
+ * Opens SQLite using better-sqlite3 when compiled, falling back to Node's
+ * built-in node:sqlite (Node 22.5+/24+) so native build gaps never block startup.
+ */
+function openDatabase(dbPath) {
+  try {
+    const Database = require("better-sqlite3");
+    const db = new Database(dbPath);
+    db.pragma("journal_mode = WAL");
+    return db;
+  } catch {
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA journal_mode = WAL");
+    db.pragma = (clause) => db.exec(`PRAGMA ${clause}`);
+    db.transaction = (fn) => (...args) => {
+      db.exec("BEGIN");
+      try {
+        const res = fn(...args);
+        db.exec("COMMIT");
+        return res;
+      } catch (err) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // ignore rollback errors after a failed transaction
+        }
+        throw err;
+      }
+    };
+    return db;
+  }
+}
 
 const dbPath = path.join(__dirname, "..", "data.sqlite");
-const db = new Database(dbPath);
-
-db.pragma("journal_mode = WAL");
+const db = openDatabase(dbPath);
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS analyses (
@@ -58,13 +90,170 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_batch_items_batch ON batch_items(batch_id);
+
+  CREATE TABLE IF NOT EXISTS http_cache (
+    cache_key TEXT PRIMARY KEY,
+    etag TEXT,
+    body_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS code_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    analysis_id INTEGER NOT NULL,
+    file TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    symbol TEXT,
+    language TEXT,
+    kind TEXT,
+    summary TEXT,
+    code TEXT NOT NULL,
+    embedding BLOB
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_code_chunks_analysis ON code_chunks(analysis_id);
+
+  CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    analysis_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    citations_json TEXT,
+    ai_explanation TEXT,
+    ai_model TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_chat_analysis ON chat_messages(analysis_id);
+
+  CREATE TABLE IF NOT EXISTS viva_focus_cache (
+    analysis_id INTEGER NOT NULL,
+    focus TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (analysis_id, focus)
+  );
+
+  CREATE TABLE IF NOT EXISTS repo_profiles (
+    repo_url TEXT PRIMARY KEY,
+    owner TEXT,
+    repo_name TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    profile_json TEXT NOT NULL
+  );
 `);
 
-// Older databases predate structural fingerprints; their rows are exact ones.
+function saveCodeChunks(analysisId, chunks) {
+  const del = db.prepare("DELETE FROM code_chunks WHERE analysis_id = ?");
+  const ins = db.prepare(`
+    INSERT INTO code_chunks (analysis_id, file, start_line, end_line, symbol, language, kind, summary, code, embedding)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  db.transaction(() => {
+    del.run(analysisId);
+    for (const c of chunks || []) {
+      ins.run(
+        analysisId,
+        c.file,
+        c.startLine,
+        c.endLine,
+        c.symbol || null,
+        c.language || null,
+        c.kind || "block",
+        c.summary || null,
+        c.code,
+        c.embedding || null
+      );
+    }
+  })();
+}
+
+function getCodeChunks(analysisId) {
+  return db
+    .prepare("SELECT id, file, start_line AS startLine, end_line AS endLine, symbol, language, kind, summary, code, embedding FROM code_chunks WHERE analysis_id = ? ORDER BY id")
+    .all(analysisId);
+}
+
+function saveChatMessage(analysisId, role, content, citations = null) {
+  const info = db
+    .prepare("INSERT INTO chat_messages (analysis_id, role, content, citations_json) VALUES (?, ?, ?, ?)")
+    .run(analysisId, role, content, citations ? JSON.stringify(citations) : null);
+  return Number(info.lastInsertRowid);
+}
+
+function updateChatMessageAi(messageId, aiExplanation, aiModel = null) {
+  if (!messageId) return;
+  db.prepare("UPDATE chat_messages SET ai_explanation = ?, ai_model = ? WHERE id = ?")
+    .run(aiExplanation || null, aiModel || null, messageId);
+}
+
+function getChatMessages(analysisId) {
+  return db
+    .prepare("SELECT id, role, content, citations_json, ai_explanation, ai_model, created_at FROM chat_messages WHERE analysis_id = ? ORDER BY id")
+    .all(analysisId)
+    .map((m) => ({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      citations: m.citations_json ? JSON.parse(m.citations_json) : [],
+      aiExplanation: m.ai_explanation ?? undefined,
+      aiModel: m.ai_model || undefined,
+      createdAt: m.created_at,
+    }));
+}
+
+function getVivaFocusCache(analysisId, focus) {
+  const row = db
+    .prepare("SELECT payload_json FROM viva_focus_cache WHERE analysis_id = ? AND focus = ?")
+    .get(analysisId, focus);
+  if (!row) return null;
+  try {
+    return JSON.parse(row.payload_json);
+  } catch {
+    return null;
+  }
+}
+
+function setVivaFocusCache(analysisId, focus, payload) {
+  db.prepare(`
+    INSERT INTO viva_focus_cache (analysis_id, focus, payload_json, updated_at)
+    VALUES (?, ?, ?, datetime('now'))
+    ON CONFLICT(analysis_id, focus) DO UPDATE SET payload_json = excluded.payload_json, updated_at = datetime('now')
+  `).run(analysisId, focus, JSON.stringify(payload));
+}
+
+function getHttpCache(key) {
+  const row = db.prepare("SELECT etag, body_json FROM http_cache WHERE cache_key = ?").get(key);
+  if (!row) return null;
+  try {
+    return { etag: row.etag, body: JSON.parse(row.body_json) };
+  } catch {
+    return null;
+  }
+}
+
+function setHttpCache(key, etag, body) {
+  db.prepare(`
+    INSERT INTO http_cache (cache_key, etag, body_json, updated_at)
+    VALUES (?, ?, ?, datetime('now'))
+    ON CONFLICT(cache_key) DO UPDATE SET etag = excluded.etag, body_json = excluded.body_json, updated_at = datetime('now')
+  `).run(key, etag || null, JSON.stringify(body));
+}
+
+// Older databases predate structural fingerprints or AI chat persistence columns.
 if (!db.prepare("PRAGMA table_info(fingerprints)").all().some((c) => c.name === "kind")) {
   db.exec("ALTER TABLE fingerprints ADD COLUMN kind TEXT NOT NULL DEFAULT 'exact'");
 }
 db.exec("CREATE INDEX IF NOT EXISTS idx_fingerprints_kind_hash ON fingerprints(kind, hash)");
+
+const chatCols = db.prepare("PRAGMA table_info(chat_messages)").all().map((c) => c.name);
+if (!chatCols.includes("ai_explanation")) {
+  db.exec("ALTER TABLE chat_messages ADD COLUMN ai_explanation TEXT");
+}
+if (!chatCols.includes("ai_model")) {
+  db.exec("ALTER TABLE chat_messages ADD COLUMN ai_model TEXT");
+}
 
 const CHUNK = 800;
 
@@ -112,13 +301,16 @@ function totalsFor(kind, repoUrl) {
   );
 }
 
-// Compares this submission with every other analyzed repository twice: on the
-// exact code (copy-paste), and on its structure with names stripped out
-// (a copy whose variables were renamed or whose formatting was changed).
-function findSimilar({ exact, structural }, repoUrl) {
+// Compares this submission with every other analyzed repository using exact/structural
+// fingerprints AND the 17-factor JPlag profile comparison when available.
+function findSimilar({ exact, structural }, repoUrl, ownProfile = null) {
   const exactTotals = totalsFor("exact", repoUrl);
   const structTotals = totalsFor("structural", repoUrl);
-  if (!exactTotals.size && !structTotals.size) return [];
+  const profileRows = db
+    .prepare("SELECT repo_url, owner, repo_name, updated_at, profile_json FROM repo_profiles WHERE repo_url != ? ORDER BY updated_at DESC LIMIT 120")
+    .all(repoUrl);
+
+  if (!exactTotals.size && !structTotals.size && !profileRows.length) return [];
 
   const exactShared = exact.length ? sharedCounts("exact", exact, repoUrl) : new Map();
   const structShared = structural.length ? sharedCounts("structural", structural, repoUrl) : new Map();
@@ -126,11 +318,20 @@ function findSimilar({ exact, structural }, repoUrl) {
   const names = new Map(
     db.prepare("SELECT repo_url, MAX(created_at) AS created_at, owner, repo_name FROM analyses GROUP BY repo_url").all().map((r) => [r.repo_url, r])
   );
+  const profileByUrl = new Map();
+  for (const r of profileRows) {
+    try {
+      profileByUrl.set(r.repo_url, { meta: r, profile: JSON.parse(r.profile_json) });
+    } catch {
+      // ignore corrupt profile
+    }
+  }
 
-  const urls = new Set([...exactShared.keys(), ...structShared.keys()]);
+  const urls = new Set([...exactShared.keys(), ...structShared.keys(), ...profileByUrl.keys()]);
   return [...urls]
     .map((url) => {
       const meta = names.get(url) || {};
+      const profEntry = profileByUrl.get(url);
       const n = exactShared.get(url) || 0;
       const s = structShared.get(url) || 0;
       // Two different questions, both useful to a grader: how much of THIS
@@ -139,11 +340,29 @@ function findSimilar({ exact, structural }, repoUrl) {
       const coveragePercent = pct(n, exactTotals.get(url));
       const structuralPercent = pct(s, structural.length);
       const structuralCoverage = pct(s, structTotals.get(url));
-      const peakPercent = Math.max(similarityPercent, coveragePercent, structuralPercent, structuralCoverage);
+
+      let multiFactor = null;
+      if (ownProfile && profEntry && profEntry.profile) {
+        multiFactor = compareProfiles(ownProfile, profEntry.profile);
+      }
+
+      const jplagScore = multiFactor ? multiFactor.jplagScore : 0;
+      const overallPlagiarismScore = multiFactor ? multiFactor.overallPlagiarismScore : 0;
+      const peakPercent = Math.round(
+        Math.max(similarityPercent, coveragePercent, structuralPercent, structuralCoverage, jplagScore, overallPlagiarismScore) * 10
+      ) / 10;
+
+      const fullName =
+        meta.owner && meta.repo_name
+          ? `${meta.owner}/${meta.repo_name}`
+          : profEntry && profEntry.meta.owner && profEntry.meta.repo_name
+            ? `${profEntry.meta.owner}/${profEntry.meta.repo_name}`
+            : url;
+
       return {
         repoUrl: url,
-        fullName: meta.owner && meta.repo_name ? `${meta.owner}/${meta.repo_name}` : url,
-        analyzedAt: meta.created_at || null,
+        fullName,
+        analyzedAt: meta.created_at || (profEntry && profEntry.meta.updated_at) || null,
         sharedBlocks: n,
         sharedStructuralBlocks: s,
         ownBlocks: exact.length,
@@ -153,13 +372,90 @@ function findSimilar({ exact, structural }, repoUrl) {
         structuralPercent,
         structuralCoverage,
         peakPercent,
+        jplagScore,
+        jplagMatchedTiles: multiFactor ? multiFactor.jplagMatchedTiles : 0,
+        jplagMatchedTokens: multiFactor ? multiFactor.jplagMatchedTokens : 0,
+        matchedFilePairs: multiFactor ? multiFactor.matchedFilePairs : [],
+        overallPlagiarismScore,
+        factors: multiFactor ? multiFactor.factors : [],
         // Structure matches far beyond exact matches means the copy was edited.
-        disguised: Math.max(structuralPercent, structuralCoverage) >= 20 && Math.max(structuralPercent, structuralCoverage) >= 2 * Math.max(similarityPercent, coveragePercent, 1),
+        disguised:
+          Math.max(structuralPercent, structuralCoverage, jplagScore) >= 20 &&
+          Math.max(structuralPercent, structuralCoverage, jplagScore) >= 2 * Math.max(similarityPercent, coveragePercent, 1),
       };
     })
-    .filter((m) => m.peakPercent >= 8 && m.sharedBlocks + m.sharedStructuralBlocks >= 10)
+    .filter(
+      (m) =>
+        m.peakPercent >= 15 &&
+        (m.jplagScore >= 12 ||
+          m.similarityPercent >= 10 ||
+          m.structuralPercent >= 15 ||
+          (m.overallPlagiarismScore >= 25 && (m.jplagMatchedTokens > 0 || m.sharedBlocks > 0 || m.sharedStructuralBlocks > 0)))
+    )
     .sort((a, b) => b.peakPercent - a.peakPercent)
-    .slice(0, 10);
+    .slice(0, 12);
+}
+
+function saveProfile(repoUrl, owner, repoName, profile) {
+  db.prepare(`
+    INSERT INTO repo_profiles (repo_url, owner, repo_name, updated_at, profile_json)
+    VALUES (?, ?, ?, datetime('now'), ?)
+    ON CONFLICT(repo_url) DO UPDATE SET
+      owner = excluded.owner,
+      repo_name = excluded.repo_name,
+      updated_at = datetime('now'),
+      profile_json = excluded.profile_json
+  `).run(repoUrl, owner || null, repoName || null, JSON.stringify(profile));
+}
+
+function hasProfile(repoUrl) {
+  return Boolean(db.prepare("SELECT 1 FROM repo_profiles WHERE repo_url = ?").get(repoUrl));
+}
+
+function compareBatchPairs(batchId) {
+  const items = db
+    .prepare("SELECT id, student, identifier, repo_url, analysis_id, status FROM batch_items WHERE batch_id = ? AND status = 'done' ORDER BY id")
+    .all(batchId);
+  if (items.length < 2) return [];
+
+  const profiles = new Map();
+  for (const item of items) {
+    const row = db.prepare("SELECT profile_json FROM repo_profiles WHERE repo_url = ?").get(item.repo_url);
+    if (!row) continue;
+    try {
+      profiles.set(item.repo_url, JSON.parse(row.profile_json));
+    } catch {
+      // ignore corrupt profile
+    }
+  }
+
+  const pairs = [];
+  for (let i = 0; i < items.length; i++) {
+    const a = items[i];
+    const pA = profiles.get(a.repo_url);
+    if (!pA) continue;
+    for (let j = i + 1; j < items.length; j++) {
+      const b = items[j];
+      if (a.repo_url === b.repo_url) continue;
+      const pB = profiles.get(b.repo_url);
+      if (!pB) continue;
+      const cmp = compareProfiles(pA, pB);
+      const peak = Math.max(cmp.overallPlagiarismScore, cmp.jplagScore);
+      if (peak >= 15) {
+        pairs.push({
+          left: { student: a.student, identifier: a.identifier, repoUrl: a.repo_url, analysisId: a.analysis_id },
+          right: { student: b.student, identifier: b.identifier, repoUrl: b.repo_url, analysisId: b.analysis_id },
+          peakScore: Math.round(peak * 10) / 10,
+          jplagScore: cmp.jplagScore,
+          jplagMatchedTiles: cmp.jplagMatchedTiles,
+          matchedFilePairs: cmp.matchedFilePairs || [],
+          overallPlagiarismScore: cmp.overallPlagiarismScore,
+          factors: cmp.factors,
+        });
+      }
+    }
+  }
+  return pairs.sort((x, y) => y.peakScore - x.peakScore).slice(0, 40);
 }
 
 function saveFingerprint(repoUrl, { exact, structural }) {
@@ -271,7 +567,9 @@ function listBatches(limit = 20) {
 }
 
 module.exports = {
-  db, saveAnalysis, getAnalysisById, listAnalyses, findSimilar, saveFingerprint,
+  db, saveAnalysis, getAnalysisById, listAnalyses, findSimilar, saveFingerprint, saveProfile, hasProfile, compareBatchPairs,
   listRubrics, saveRubric, deleteRubric, getRubric,
   createBatch, nextPendingItem, updateBatchItem, setBatchStatus, getBatch, listBatches,
+  getHttpCache, setHttpCache, saveCodeChunks, getCodeChunks, saveChatMessage, updateChatMessageAi, getChatMessages,
+  getVivaFocusCache, setVivaFocusCache,
 };

@@ -417,7 +417,88 @@ async function analyzeGitHistory(git, { shallow = false } = {}) {
     artifactFileCount,
     singleTouchFiles,
     firstCommitHash,
+    commitHashes: commitSizes.map((c) => c.hash),
+    commitSubjects: subjects,
   };
 }
 
-module.exports = { analyzeGitHistory, MERGE_SUBJECT };
+// Summarizes commits authored after the fork creation date (or by contributors
+// other than the original repository owner) as an offline fallback when GitHub's
+// compare endpoint cannot be reached.
+async function analyzePostForkLocal(git, { createdAt, sourceOwner } = {}) {
+  const sinceMs = createdAt ? Date.parse(createdAt) - 60000 : NaN;
+  const upstream = sourceOwner ? sourceOwner.toLowerCase() : null;
+  const logText = await raw(git, [
+    "log",
+    "--no-merges",
+    "--numstat",
+    "--max-count=1000",
+    `--format=${REC}%H${FLD}%an${FLD}%ae${FLD}%aI${FLD}%s`,
+  ]);
+  if (!logText) return null;
+
+  let commitsAhead = 0;
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+  let codeAdditions = 0;
+  let codeDeletions = 0;
+  let docsConfigAdditions = 0;
+  const fileStats = new Map();
+  let include = false;
+
+  for (const line of logText.split("\n")) {
+    if (line.startsWith(REC)) {
+      const [, name, email, iso] = line.slice(1).split(FLD);
+      if (isBotAuthor(name, email)) {
+        include = false;
+        continue;
+      }
+      const norm = normalizeAuthor(name, email);
+      const t = Date.parse(iso);
+      const afterFork = Number.isFinite(sinceMs) && Number.isFinite(t) ? t >= sinceMs : false;
+      const diffOwner = upstream ? !norm.key.includes(upstream) && norm.name.toLowerCase() !== upstream : false;
+      include = afterFork || (!Number.isFinite(sinceMs) && diffOwner);
+      if (include) commitsAhead++;
+      continue;
+    }
+    if (!include || !line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const p = cleanPath(parts[2].trim());
+    if (isGeneratedPath(p)) continue;
+    const add = parts[0] === "-" ? 0 : parseInt(parts[0], 10) || 0;
+    const del = parts[1] === "-" ? 0 : parseInt(parts[1], 10) || 0;
+    const kind = classifyContribution(p);
+    totalAdditions += add;
+    totalDeletions += del;
+    if (kind === "code") {
+      codeAdditions += add;
+      codeDeletions += del;
+    } else {
+      docsConfigAdditions += add;
+    }
+    const prev = fileStats.get(p) || { path: p, status: "modified", additions: 0, deletions: 0, kind };
+    prev.additions += add;
+    prev.deletions += del;
+    fileStats.set(p, prev);
+  }
+
+  return {
+    available: true,
+    method: "local-date-fallback",
+    commitsAhead,
+    commitsBehind: null,
+    filesChanged: fileStats.size,
+    totalAdditions,
+    totalDeletions,
+    codeAdditions,
+    codeDeletions,
+    docsConfigAdditions,
+    topChangedFiles: [...fileStats.values()]
+      .filter((f) => f.kind === "code")
+      .sort((a, b) => b.additions - a.additions)
+      .slice(0, 10),
+  };
+}
+
+module.exports = { analyzeGitHistory, analyzePostForkLocal, MERGE_SUBJECT };

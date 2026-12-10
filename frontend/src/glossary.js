@@ -93,6 +93,22 @@ export const METRICS = {
   unusedcode: g("Functions or exports that nothing else in the project references. This is a heuristic.", "A high count can mean pasted code that was never used."),
   unusedcodeheuristic: g("Functions or exports that nothing else in the project references. This is a heuristic.", "A high count can mean pasted code that was never used."),
 
+  // Viva sheet
+  projectquestions: g("High-level oral viva questions about the project's purpose, architecture, user/data flow, design choices, and testing.", "Ask these during the live viva instead of memorizing function syntax."),
+  projectcomponents: g("Distinct non-root modules or architecture layers detected across the project.", "Shows how the system is divided into major building blocks."),
+  comprehensionmcqs: g("Auto-generated project comprehension questions on folder layout, stack choices, entry points, and tests.", "Have the student pick an answer before clicking Reveal answer."),
+  primarycontributor: g("Top contributor across project source history or complex authored modules.", "In a team project, ensure every member defends the subsystem they built."),
+  functionsselected: g("Complex or well-connected source functions chosen for optional code-authorship verification.", "Expand only when checking whether the student wrote specific functions."),
+  openquestions: g("Project-level design, workflow, reliability, and testing viva questions.", "Use these to check whether the student understands what they built."),
+  multiplechoice: g("Auto-graded comprehension questions derived from project structure and stack.", "Have the student pick an answer before clicking Reveal answer."),
+  primarydefendant: g("Contributor who authored most of the selected complex functions via git blame.", "In a team submission, verify that other members can also explain parts they built."),
+
+  // Whole class batch
+  submissions: g("Total student repositories queued in this batch run.", "Compare with failed rows to see any private or invalid URLs."),
+  classaverage: g("Mean overall score across all completed student submissions in this batch.", "Use as a cohort baseline."),
+  needsreview: g("Submissions flagged as a fork, public archive match, classmate overlap, or 0% deletion churn.", "Prioritize these submissions for manual and viva review."),
+  export: g("Download a CSV spreadsheet containing scores, metrics, and integrity flags for the whole batch.", "Open in Excel or Google Sheets for final grading."),
+
   // Repository health
   commits30days: g("Commits made in the last 30 days.", "Context only."),
   commits90days: g("Commits made in the last 90 days.", "Context only."),
@@ -103,6 +119,8 @@ export const METRICS = {
 
 // Section-level explanations, keyed by section id.
 export const SECTIONS = {
+  "sec-onboarding": g("A 30-second briefing of what the student built: purpose, stack, entry files, folder roles, and how to run it.", "Read this first to get oriented on an unfamiliar repository."),
+  "sec-chat": g("2-stage offline code search & Q&A: fast all-MiniLM-L6-v2 vector retrieval + EmbeddingGemma 2 (q4) code re-scoring + static scan facts, with optional local AI prose.", "Ask about validation, error handling, flow, or concepts; the top matching snippet opens automatically."),
   "sec-overview": g("The overall grade and a score for every category, weighted by the rubric you chose.", "Open any category below for the evidence behind its score."),
   "sec-authorship": g("Who wrote the code and when, taken from the git history. Parity is measured on source code, so editing a README does not count as equal work.", "Look for balanced contributions and steady activity."),
   "sec-churn": g("Compares lines added with lines deleted. Genuine development involves mistakes and rewrites, so some deletion is expected.", "A history with almost no deletions suggests code was pasted in whole."),
@@ -110,7 +128,7 @@ export const SECTIONS = {
   "sec-provenance": g("Where the repository came from: whether it is a GitHub fork or was generated from a template.", "A fork shows the student began from another person's finished project."),
   "sec-archive": g("Checks each source file against Software Heritage, a public archive of over 250 million repositories. Edited files are traced with GitHub code search.", "A match is a lead to investigate, not proof of copying."),
   "sec-originality": g("Separates the student's own code from scaffolding, libraries and generated files, and compares against other submissions in this tool.", "Overlap between classmates deserves a manual comparison."),
-  "sec-viva": g("Questions about how the program is designed, built from the code's own structure, with the git blame author for each function and a multiple-choice set with an answer key.", "Ask the named author to explain the code."),
+  "sec-viva": g("Project-level viva questions on system purpose, architecture, workflow, stack choices, failure handling, and ownership, plus optional git-blame code checks.", "Use Project viva questions first; expand Code-level drill-down only to verify authorship."),
   "sec-quality": g("Function size, branching, nesting and duplicated code across the student's source files.", "High complexity and long functions are harder to test and maintain."),
   "sec-robustness": g("Patterns that compile but fail in practice: swallowed errors, injection risks, debug leftovers and oversized units.", "Fix high-severity findings first."),
   "sec-testing": g("Whether tests exist and how much they contain. Tests are detected but not executed.", "Check the number of test cases and assertions, not just the folder size."),

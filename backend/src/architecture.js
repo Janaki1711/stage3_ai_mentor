@@ -4,6 +4,7 @@
 const fs = require("fs");
 const path = require("path");
 const { isStdlib } = require("./stdlib");
+const { readTextFileSync } = require("./paths");
 
 const JS_EXT = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue"];
 const IMPORT_PATTERNS = [
@@ -105,6 +106,62 @@ function topPackage(spec) {
   return clean.startsWith("@") ? clean.split("/").slice(0, 2).join("/") : clean.split(/[/.]/)[0];
 }
 
+function classifyLayer(filePath, specs = []) {
+  const p = String(filePath || "").toLowerCase();
+  if (/(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\./.test(p) || /test_[^/]+\.py$/.test(p)) return "Tests";
+  if (/\.(?:jsx|tsx|vue|svelte|css|scss|html)$/.test(p) || /(?:^|\/)(?:frontend|client|components|pages|views|ui)\//.test(p)) return "UI / Frontend";
+  if (/(?:^|\/)(?:routes?|controllers?|endpoints?|api|server|app|main)\b/.test(p) || specs.some((s) => WEB_PACKAGES.test(topPackage(s)))) return "API / Entry";
+  if (/(?:^|\/)(?:db|database|models?|schema|store|repositories|migrations)\b/.test(p) || specs.some((s) => DB_PACKAGES.test(topPackage(s)))) return "Data / DB";
+  if (/(?:^|\/)(?:utils?|helpers?|common|shared|lib|config|glossary|paths|languages|stdlib)\b/.test(p)) return "Utils / Shared";
+  return "Core Logic";
+}
+
+function buildVisualArchitecture(graph, importsByFile, fanIn, cycles) {
+  if (!graph.size) return { nodes: [], edges: [], layers: [] };
+  const cycleEdges = new Set();
+  for (const c of cycles) {
+    for (let i = 0; i < c.length - 1; i++) cycleEdges.add(`${c[i]}->${c[i + 1]}`);
+  }
+
+  const ranked = [...graph.keys()]
+    .map((file) => {
+      const t = graph.get(file) || new Set();
+      const info = importsByFile.get(file) || { specs: [] };
+      const fi = fanIn.get(file) || 0;
+      const fo = t.size;
+      return {
+        id: file,
+        label: file.split("/").pop(),
+        layer: classifyLayer(file, info.specs),
+        fanIn: fi,
+        fanOut: fo,
+        score: fi + fo,
+      };
+    })
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+    .slice(0, 22);
+
+  const included = new Set(ranked.map((n) => n.id));
+  const edges = [];
+  for (const node of ranked) {
+    for (const target of graph.get(node.id) || []) {
+      if (!included.has(target)) continue;
+      edges.push({
+        from: node.id,
+        to: target,
+        circular: cycleEdges.has(`${node.id}->${target}`),
+      });
+    }
+  }
+
+  const layerOrder = ["UI / Frontend", "API / Entry", "Core Logic", "Data / DB", "Utils / Shared", "Tests"];
+  const layers = layerOrder
+    .map((name) => ({ name, nodes: ranked.filter((n) => n.layer === name) }))
+    .filter((l) => l.nodes.length > 0);
+
+  return { nodes: ranked, edges: edges.slice(0, 60), layers };
+}
+
 function buildModuleGraph(importsByFile, fileSet) {
   const graph = new Map();
   const fanIn = new Map();
@@ -144,6 +201,8 @@ function buildModuleGraph(importsByFile, fileSet) {
   const totalEdges = fanOuts.reduce((s, f) => s + f.fanOut, 0);
   const allPackages = [...external.keys(), ...stdlibUsed.keys()];
 
+  const visual = buildVisualArchitecture(graph, importsByFile, fanIn, cycles);
+
   return {
     modules: graph.size,
     internalEdges: totalEdges,
@@ -158,6 +217,7 @@ function buildModuleGraph(importsByFile, fileSet) {
     circularCount: cycles.length,
     circular: cycles.slice(0, 6).map((c) => c.map((f) => f.split("/").pop()).join(" -> ")),
     circularFull: cycles.slice(0, 6),
+    visual,
   };
 }
 
@@ -200,7 +260,7 @@ function analyzeReadme(rootDir, allRel) {
 
   let text = "";
   try {
-    text = fs.readFileSync(path.join(rootDir, file), "utf8");
+    text = readTextFileSync(path.join(rootDir, file));
   } catch {
     return { present: false, score: 0, sections: [] };
   }
@@ -236,7 +296,7 @@ function analyzeCompleteness(rootDir, allRel, { hasTests, envUsage, hasCI, hasLi
   let runnable = has(/^(?:Makefile|Dockerfile|docker-compose\.ya?ml|run[\w.-]*\.(?:bat|sh|cmd|ps1)|start[\w.-]*\.(?:bat|sh|cmd)|manage\.py|__main__\.py|main\.py|app\.py|gui\.py)$/i);
   if (!runnable) {
     try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+      const pkg = JSON.parse(readTextFileSync(path.join(rootDir, "package.json")));
       runnable = Boolean(pkg.scripts && Object.keys(pkg.scripts).length);
     } catch {
       runnable = false;

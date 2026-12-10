@@ -3,6 +3,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { readTextFileSync } = require("./paths");
 
 const MAX_CHECKED = 80;
 const MAX_VULN_QUERIES = 150;
@@ -14,7 +15,7 @@ const SKIP_DIRS = /(?:^|\/)(?:tests?|fixtures?|examples?|docs?|samples?|e2e|__te
 
 function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
+    return JSON.parse(readTextFileSync(file));
   } catch {
     return null;
   }
@@ -84,7 +85,7 @@ function parseNpm(rootDir, manifestRel, allManifests) {
 function parseRequirements(rootDir, manifestRel) {
   let text;
   try {
-    text = fs.readFileSync(path.join(rootDir, manifestRel), "utf8");
+    text = readTextFileSync(path.join(rootDir, manifestRel));
   } catch {
     return null;
   }

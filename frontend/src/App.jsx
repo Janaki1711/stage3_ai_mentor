@@ -134,7 +134,7 @@ export default function App() {
             <div className="main-layout">
               <main className="main-content">
                 {result ? (
-                  <Dashboard data={result} onReanalyze={runAnalysis} busy={loading} />
+                  <Dashboard key={result.id || (result.repo && result.repo.url) || "report"} data={result} onReanalyze={runAnalysis} busy={loading} />
                 ) : (
                   !loading && <div className="empty-state">The evaluation report will appear here.</div>
                 )}

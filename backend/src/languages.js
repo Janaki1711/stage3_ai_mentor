@@ -297,11 +297,18 @@ function linguistBreakdown(records) {
     .sort((a, b) => b.bytes - a.bytes);
 }
 
-function colorFor(languageName) {
+function languageByName(languageName) {
+  if (!languageName) return null;
+  const target = String(languageName).trim().toLowerCase();
   for (const l of [...Object.values(BY_EXTENSION), ...Object.values(BY_FILENAME)]) {
-    if (l.name === languageName) return l.color;
+    if (l.name.toLowerCase() === target) return l;
   }
-  return "#8792a5";
+  return null;
+}
+
+function colorFor(languageName) {
+  const found = languageByName(languageName);
+  return found ? found.color : "#8792a5";
 }
 
 module.exports = {
@@ -314,6 +321,7 @@ module.exports = {
   linguistBreakdown,
   parseLinguistAttributes,
   attributeOverrides,
+  languageByName,
   colorFor,
   ANALYZABLE,
   SCRIPT_LANGUAGES,

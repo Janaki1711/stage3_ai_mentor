@@ -40,8 +40,10 @@ function findUrl(cells) {
   return null;
 }
 
+const MAX_ROSTER_ROWS = 200;
+
 function parseRoster(text) {
-  const raw = String(text || "").replace(/^﻿/, "");
+  const raw = String(text || "").replace(/^\uFEFF/, "");
   if (!raw.trim()) return { error: "The roster file is empty.", rows: [], skipped: [] };
 
   const lines = raw.split(/\r\n|\r|\n/).filter((l) => l.trim());
@@ -86,6 +88,12 @@ function parseRoster(text) {
       identifier: (idIdx !== -1 ? cells[idIdx] : others[1]) || null,
       repoUrl: canonical,
     });
+    if (rows.length >= MAX_ROSTER_ROWS) {
+      if (i + 1 < lines.length) {
+        skipped.push({ line: i + 2, reason: `batch capped at ${MAX_ROSTER_ROWS} repositories`, text: `${lines.length - i - 1} more line(s) skipped` });
+      }
+      break;
+    }
   }
 
   return { rows, skipped, hasHeader };

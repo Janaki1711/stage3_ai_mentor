@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Badge, Card, DataTable, Kpi, ProgressBar, Section, StatLine, chartAxis, chartTooltip, fmt } from "../ui";
 
@@ -17,9 +18,13 @@ const COMPOSITION_COLORS = {
 
 export default function Originality({ data }) {
   const o = data.originality;
+  const [selectedRepoUrl, setSelectedRepoUrl] = useState(null);
   if (!o) return null;
 
+  const selectedMatch = selectedRepoUrl ? o.similarSubmissions.find((s) => s.repoUrl === selectedRepoUrl) : null;
+
   const topMatch = o.similarSubmissions.length ? o.similarSubmissions[0] : null;
+  const topOverlapScore = topMatch ? (topMatch.overallPlagiarismScore ?? topMatch.peakPercent) : 0;
   const effTone = o.effectivePercent === null ? undefined : o.effectivePercent >= 60 ? "success" : o.effectivePercent >= 35 ? "warning" : "danger";
 
   const composition = (o.composition || []).filter((c) => c.files > 0);
@@ -37,9 +42,9 @@ export default function Originality({ data }) {
         <Kpi label="Scaffolding lines" value={fmt(o.boilerplateLines)} hint={`${fmt(o.boilerplateFiles)} template files`} />
         <Kpi
           label="Highest overlap"
-          value={topMatch ? `${topMatch.peakPercent}%` : "none"}
+          value={topMatch ? `${topOverlapScore}%` : "none"}
           hint={topMatch ? topMatch.fullName : "no matching submissions"}
-          tone={topMatch ? (topMatch.peakPercent >= 25 ? "danger" : "warning") : "success"}
+          tone={topMatch ? (topOverlapScore >= 25 ? "danger" : "warning") : "success"}
         />
       </div>
 
@@ -104,33 +109,65 @@ export default function Originality({ data }) {
 
       <Card
         title="Overlap with other analyzed repositories"
-        subtitle="Matching blocks of 6+ consecutive code lines, ignoring scaffolding. Every repository you analyze is added to this comparison set."
+        subtitle="Combines 6-line exact/structural fingerprinting with JPlag RKR-GST AST tiling and 17-factor structural similarity."
         info={{
-          what: "Each submission is fingerprinted twice: once on its exact code, and once on its structure with variable and function names stripped out. The structural check still matches a copy whose names were changed.",
-          good: "Under 10% is normal. A structural match far above the exact match, marked 'renamed copy', is the pattern of copied code with edited names.",
+          what: "Each submission is profiled on exact code, stripped AST tokens (JPlag RKR-GST), call/control-flow structure, algorithms, DB schemas, routes, and git commits so renamed copies are caught.",
+          good: "Under 15% is normal. High JPlag AST or 17-factor scores marked 'renamed copy' indicate copied logic even when identifiers were renamed.",
         }}
       >
         <DataTable
           columns={[
             { key: "fullName", label: "Repository", render: (r) => <a href={r.repoUrl} target="_blank" rel="noreferrer">{r.fullName}</a> },
-            { key: "sharedBlocks", label: "Exact blocks", num: true, render: (r) => fmt(r.sharedBlocks) },
-            { key: "similarityPercent", label: "Exact of this", num: true, render: (r) => `${r.similarityPercent}%` },
-            { key: "structuralPercent", label: "Structure of this", num: true, render: (r) => `${r.structuralPercent}%` },
-            { key: "structuralCoverage", label: "Structure of that", num: true, render: (r) => `${r.structuralCoverage}%` },
+            { key: "overallPlagiarismScore", label: "17-Factor", num: true, render: (r) => `${r.overallPlagiarismScore ?? r.peakPercent}%` },
+            { key: "jplagScore", label: "JPlag AST", num: true, render: (r) => `${r.jplagScore ?? 0}%` },
+            { key: "similarityPercent", label: "Exact", num: true, render: (r) => `${r.similarityPercent}%` },
+            { key: "structuralPercent", label: "Structure", num: true, render: (r) => `${r.structuralPercent}%` },
             {
               key: "peakPercent",
               label: "Flag",
-              render: (r) =>
-                r.disguised ? (
-                  <Badge tone="danger">renamed copy</Badge>
-                ) : (
-                  <Badge tone={r.peakPercent >= 25 ? "danger" : "warning"}>{r.peakPercent >= 25 ? "investigate" : "review"}</Badge>
-                ),
+              render: (r) => {
+                const score = r.overallPlagiarismScore ?? r.peakPercent;
+                const open = selectedRepoUrl === r.repoUrl;
+                return (
+                  <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                    {r.disguised ? (
+                      <Badge tone="danger">renamed copy</Badge>
+                    ) : (
+                      <Badge tone={score >= 25 ? "danger" : "warning"}>{score >= 25 ? "investigate" : "review"}</Badge>
+                    )}
+                    {r.factors && r.factors.length > 0 && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => setSelectedRepoUrl(open ? null : r.repoUrl)}
+                      >
+                        {open ? "Hide" : "17 factors"}
+                      </button>
+                    )}
+                  </span>
+                );
+              },
             },
           ]}
           rows={o.similarSubmissions}
           empty="No overlap found with any previously analyzed repository."
         />
+        {selectedMatch && (
+          <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+            <div className="kpi-label" style={{ marginBottom: 8 }}>
+              17-Factor Breakdown vs {selectedMatch.fullName}
+            </div>
+            <DataTable
+              columns={[
+                { key: "name", label: "Factor" },
+                { key: "score", label: "Similarity", num: true, render: (f) => (f.applicable && f.score !== null ? `${f.score}%` : "n/a") },
+                { key: "evidence", label: "Evidence", render: (f) => f.evidence || "—" },
+              ]}
+              rows={selectedMatch.factors || []}
+              limit={17}
+            />
+          </div>
+        )}
         <p className="footnote">
           Overlap is evidence to check by hand, not proof of copying: shared tutorials, common libraries and forked starter code all produce matches.
         </p>

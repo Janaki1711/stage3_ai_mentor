@@ -9,9 +9,10 @@ const {
 const { scanSecrets, scanFilename } = require("./secrets");
 const { scanPatterns, checkStructure, summarizeFindings } = require("./patterns");
 const { extractImports } = require("./architecture");
+const { isUtf16Buffer, decodeTextBuffer, readTextFileSync } = require("./paths");
 const {
   detectLanguage, isDocumentationPath, isVendoredPath, isGeneratedPath, repoContext, notebookSource, linguistBreakdown,
-  parseLinguistAttributes, attributeOverrides, ANALYZABLE, SCRIPT_LANGUAGES,
+  parseLinguistAttributes, attributeOverrides, languageByName, ANALYZABLE, SCRIPT_LANGUAGES,
 } = require("./languages");
 
 // Export-based unused-code detection only makes sense where modules declare
@@ -83,7 +84,7 @@ function functionMaintainability(length, complexity) {
 function readEntryFiles(rootDir, allRel) {
   const entries = new Set();
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+    const pkg = JSON.parse(readTextFileSync(path.join(rootDir, "package.json")));
     const add = (p) => typeof p === "string" && entries.add(p.replace(/^\.\//, ""));
     add(pkg.main);
     add(pkg.module);
@@ -119,7 +120,7 @@ function analyzeRepository(rootDir) {
 
   let attrRules = [];
   try {
-    attrRules = parseLinguistAttributes(fs.readFileSync(path.join(rootDir, ".gitattributes"), "utf8"));
+    attrRules = parseLinguistAttributes(readTextFileSync(path.join(rootDir, ".gitattributes")));
   } catch {
     // no .gitattributes
   }
@@ -159,6 +160,7 @@ function analyzeRepository(rootDir) {
   let magicNumbers = 0;
   let longParamCount = 0;
   let envUsage = false;
+  let gitattributesHidden = 0;
 
   let totalFiles = 0;
   let analyzedFiles = 0;
@@ -199,16 +201,17 @@ function analyzeRepository(rootDir) {
       skippedFiles++;
       continue;
     }
-    if (buffer.subarray(0, 8000).includes(0)) {
+    if (!isUtf16Buffer(buffer) && buffer.subarray(0, 8000).includes(0)) {
       skippedFiles++;
       continue;
     }
-    const text = buffer.toString("utf8");
+    const text = decodeTextBuffer(buffer);
     if (stat.size <= MAX_SECRET_SCAN_BYTES) secretFindings.push(...scanSecrets(rel, text, isTest));
 
     const attrs = attributeOverrides(attrRules, rel);
-    let lang = detectLanguage(rel, text.slice(0, 6000), langContext);
+    let lang = (attrs.language && languageByName(attrs.language)) || detectLanguage(rel, text.slice(0, 6000), langContext);
     if (!lang || attrs.detectable === false) {
+      if (attrs.detectable === false && isProgramExt(rel)) gitattributesHidden++;
       skippedFiles++;
       continue;
     }
@@ -217,6 +220,9 @@ function analyzeRepository(rootDir) {
     const documentation = attrs.documentation ?? isDocumentationPath(rel);
     const vendored = attrs.vendored ?? isVendoredPath(rel, text);
     const generated = attrs.generated ?? isGeneratedPath(rel);
+    if ((attrs.vendored === true || attrs.generated === true) && isProgramExt(rel) && !isGeneratedPath(rel) && !isVendoredPath(rel, text)) {
+      gitattributesHidden++;
+    }
     const category = categorize({ lang, documentation, vendored, generated, isTest, docsAreSource });
     linguistRecords.push({ lang, vendored, documentation, generated, sizeBytes: stat.size });
 
@@ -284,7 +290,7 @@ function analyzeRepository(rootDir) {
       magicNumbers += pat.magicNumbers;
       const structural = checkStructure(rel, lines, analysisLanguage);
       if (structural) structuralIssues.push(structural);
-      if (!envUsage && ENV_USAGE.test(analysisText)) envUsage = true;
+      if (!envUsage && lines.some((l) => l.kind === "code" && ENV_USAGE.test(l.code))) envUsage = true;
 
       importsByFile.set(rel, { language: analysisLanguage, specs: extractImports(rawLines, lines, analysisLanguage) });
       const decl = analysisText.match(/^\s*(?:package|namespace)\s+([\w.]+)/m);
@@ -452,6 +458,7 @@ function analyzeRepository(rootDir) {
     hasLicenseFile: allRel.some((p) => /^(?:license|licence|copying)(?:\.|$)/i.test(p)),
     hasGitignore: allRel.includes(".gitignore"),
     hasCI: allRel.some((p) => /^\.github\/workflows\/|^\.circleci\/|^\.gitlab-ci\.yml$|^\.travis\.yml$|^Jenkinsfile$|^azure-pipelines\.yml$/.test(p)),
+    gitattributesHidden,
   };
   const testResult = {
     ...testing,

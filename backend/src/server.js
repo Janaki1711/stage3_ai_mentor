@@ -6,24 +6,88 @@ const express = require("express");
 const cors = require("cors");
 const simpleGit = require("simple-git");
 
+for (const envCandidate of [path.join(__dirname, "..", ".env"), path.join(__dirname, "..", "..", ".env")]) {
+  if (fs.existsSync(envCandidate) && typeof process.loadEnvFile === "function") {
+    try {
+      process.loadEnvFile(envCandidate);
+    } catch {
+      // ignore malformed optional .env
+    }
+  }
+}
+
 const { analyzeRepository } = require("./analyzer");
 const { analyzeDependencies } = require("./dependencies");
-const { analyzeGitHistory } = require("./gitHistory");
+const { analyzeGitHistory, analyzePostForkLocal } = require("./gitHistory");
 const { analyzeArchitecture } = require("./architecture");
 const { analyzeOriginality } = require("./originality");
 const { checkArchive } = require("./softwareHeritage");
 const { colorFor } = require("./languages");
-const { buildVivaSheet } = require("./viva");
+const { repairGarbledUtf16String, cleanProseText } = require("./paths");
+const { buildVivaSheet, generateFocusedViva, refreshProjectViva, streamFocusedVivaAi } = require("./viva");
 const { computeScores } = require("./scoring");
-const { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity, fetchRepoLanguages, forkProvenance } = require("./github");
+const { parseGithubUrl, fetchRepoMetadata, fetchRepoActivity, fetchRepoLanguages, fetchForkContribution, forkProvenance } = require("./github");
+const { extractCodeChunks } = require("./chunker");
+const { indexChunkEmbeddings, warmRagModels } = require("./rag");
+const { buildOnboardingReport } = require("./onboarding");
+const { checkOllamaStatus, warmOllamaModel } = require("./llm");
+const { answerRepoQuestion, streamAiExplanation } = require("./chat");
 const { BUILT_IN, DEFAULT_WEIGHTS, validateRubric, normalizeWeights } = require("./rubric");
 const { parseRoster } = require("./roster");
 const store = require("./db");
 
 const app = express();
 const PORT = process.env.PORT || 4000;
-const ANALYSIS_VERSION = 5;
+const ANALYSIS_VERSION = 8;
 const FULL_HISTORY_MAX_KB = 300000;
+const CLONE_TIMEOUT_MS = 120000;
+const TEMP_ROOT = path.join(os.tmpdir(), "gh-code-analyzer");
+
+function cleanupStaleTempDirs() {
+  try {
+    if (!fs.existsSync(TEMP_ROOT)) return;
+    const cutoff = Date.now() - 3600000;
+    for (const name of fs.readdirSync(TEMP_ROOT)) {
+      const p = path.join(TEMP_ROOT, name);
+      try {
+        if (fs.statSync(p).mtimeMs < cutoff) fs.rmSync(p, { recursive: true, force: true });
+      } catch {
+        // ignore active or unreadable entries
+      }
+    }
+  } catch {
+    // non-fatal cleanup
+  }
+}
+cleanupStaleTempDirs();
+
+let analysisQueue = Promise.resolve();
+function serializeAnalysis(task) {
+  const next = analysisQueue.then(task, task);
+  analysisQueue = next.catch(() => {});
+  return next;
+}
+
+async function cloneRepository(cloneUrl, tempDir, shallow) {
+  const baseArgs = shallow ? ["--depth", "100", "--single-branch", "--no-tags"] : ["--single-branch", "--no-tags"];
+  const gitClient = () =>
+    simpleGit({ timeout: { block: CLONE_TIMEOUT_MS } })
+      .env("GIT_TERMINAL_PROMPT", "0")
+      .env("GIT_LFS_SKIP_SMUDGE", "1");
+  try {
+    await gitClient().clone(cloneUrl, tempDir, [...baseArgs, "--filter=blob:limit=2m"]);
+  } catch (err) {
+    // Retry without partial-clone filter if git or remote rejects --filter,
+    // cleaning partial checkout first.
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    fs.mkdirSync(tempDir, { recursive: true });
+    if (/filter/i.test(err.message || "")) {
+      await gitClient().clone(cloneUrl, tempDir, baseArgs);
+    } else {
+      throw err;
+    }
+  }
+}
 
 app.use(cors());
 app.use(express.json({ limit: "2mb" }));
@@ -57,8 +121,59 @@ function buildHealth(metadata, activity, flags, testing, authorship) {
   };
 }
 
+// Lightweight reference-repo profiler for fork parents and GitHub near-match hits
+// so 17-Factor JPlag comparison runs automatically even if the source repo was
+// never manually analyzed before.
+async function indexExternalReferenceRepo(repoUrl, httpCache) {
+  const parsed = parseGithubUrl(repoUrl);
+  if (!parsed) return false;
+  const { owner, repo } = parsed;
+  const cloneUrl = `https://github.com/${owner}/${repo}.git`;
+  const tempDir = path.join(TEMP_ROOT, `ref-${crypto.randomUUID()}`);
+  try {
+    const metadata = await fetchRepoMetadata(owner, repo, httpCache);
+    if ((metadata.size || 0) > 150000) return false;
+    fs.mkdirSync(tempDir, { recursive: true });
+    await cloneRepository(cloneUrl, tempDir, true);
+    const git = simpleGit(tempDir);
+    const { internals, ...analysis } = analyzeRepository(tempDir);
+    const authorship = await analyzeGitHistory(git, { shallow: true });
+    const originality = analyzeOriginality({
+      rootDir: tempDir,
+      allRel: internals.allRel,
+      fileRecords: internals.fileRecords,
+      fingerprintsByFile: internals.fingerprintsByFile,
+      singleTouchFiles: authorship.available ? authorship.singleTouchFiles : [],
+      repoUrl: metadata.html_url || cloneUrl,
+      store: null,
+      importsByFile: internals.importsByFile,
+      dependencies: { packagesList: [] },
+      fnStats: internals.functionStats,
+      naming: analysis.naming,
+      authorship,
+      referenceFiles: internals.referenceFiles,
+    });
+    const canonicalUrl = metadata.html_url || `https://github.com/${owner}/${repo}`;
+    if (originality.fingerprint.exact.length + originality.fingerprint.structural.length) {
+      store.saveFingerprint(canonicalUrl, originality.fingerprint);
+    }
+    if (originality.profile) {
+      store.saveProfile(canonicalUrl, owner, repo, originality.profile);
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rm(tempDir, { recursive: true, force: true }, () => {});
+  }
+}
+
 // Runs the whole pipeline for one repository and returns the saved result.
-async function runAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
+function runAnalysis(repoUrl, opts = {}) {
+  return serializeAnalysis(() => executeAnalysis(repoUrl, opts));
+}
+
+async function executeAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
   const parsed = parseGithubUrl(repoUrl);
   if (!parsed) {
     const err = new Error("Please provide a valid GitHub repository URL, e.g. https://github.com/owner/repo");
@@ -68,25 +183,38 @@ async function runAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
 
   const { owner, repo } = parsed;
   const cloneUrl = `https://github.com/${owner}/${repo}.git`;
-  const tempDir = path.join(os.tmpdir(), "gh-code-analyzer", crypto.randomUUID());
+  const tempDir = path.join(TEMP_ROOT, crypto.randomUUID());
+  const httpCache = { get: store.getHttpCache, set: store.setHttpCache };
 
   try {
     let metadata;
+    let rateLimited = false;
     try {
-      metadata = await fetchRepoMetadata(owner, repo);
+      metadata = await fetchRepoMetadata(owner, repo, httpCache);
     } catch (metaErr) {
-      const err = new Error(metaErr.message);
-      err.status = 404;
-      throw err;
+      if (metaErr.rateLimited) {
+        rateLimited = true;
+        metadata = {
+          full_name: `${owner}/${repo}`,
+          description: "",
+          html_url: `https://github.com/${owner}/${repo}`,
+          default_branch: "main",
+          size: 0,
+          _rateLimited: true,
+        };
+      } else {
+        const err = new Error(metaErr.message);
+        err.status = metaErr.networkError ? 503 : 404;
+        throw err;
+      }
     }
 
     fs.mkdirSync(tempDir, { recursive: true });
-    const activityPromise = fetchRepoActivity(owner, repo);
-    const languagesPromise = fetchRepoLanguages(owner, repo);
+    const activityPromise = rateLimited ? Promise.resolve({ pullRequests: null }) : fetchRepoActivity(owner, repo);
+    const languagesPromise = rateLimited ? Promise.resolve(null) : fetchRepoLanguages(owner, repo, httpCache);
 
     const shallow = (metadata.size || 0) > FULL_HISTORY_MAX_KB;
-    const cloneOptions = shallow ? ["--depth", "100", "--single-branch", "--no-tags"] : ["--single-branch", "--no-tags"];
-    await simpleGit().clone(cloneUrl, tempDir, cloneOptions);
+    await cloneRepository(cloneUrl, tempDir, shallow);
     const git = simpleGit(tempDir);
 
     const { manifestPaths, flags, internals, ...analysis } = analyzeRepository(tempDir);
@@ -109,12 +237,19 @@ async function runAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
     });
 
     const originality = analyzeOriginality({
+      rootDir: tempDir,
       allRel: internals.allRel,
       fileRecords: internals.fileRecords,
       fingerprintsByFile: internals.fingerprintsByFile,
       singleTouchFiles: authorship.available ? authorship.singleTouchFiles : [],
       repoUrl: metadata.html_url || cloneUrl,
       store: { findSimilar: store.findSimilar },
+      importsByFile: internals.importsByFile,
+      dependencies,
+      fnStats: internals.functionStats,
+      naming: analysis.naming,
+      authorship,
+      referenceFiles: internals.referenceFiles,
     });
 
     // Only student-written files are worth checking against the archive;
@@ -126,20 +261,102 @@ async function runAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
       ? { available: false, checked: 0, matched: 0, matches: [], reason: "Archive lookup skipped for this run.", nearMatch: { attempted: false } }
       : await checkArchive(archiveTargets, { git, ownRepo: `${owner}/${repo}` });
 
-    const viva = await buildVivaSheet(git, internals.functionStats, { hasHistory: authorship.available });
+    const llmStatus = await checkOllamaStatus();
+    const rawChunks = extractCodeChunks(tempDir, {
+      allRel: internals.allRel,
+      fileRecords: internals.fileRecords,
+      fnStats: internals.functionStats,
+      readmeFile: architecture.readme && architecture.readme.file,
+    });
+    const githubLanguages = await languagesPromise;
+    analysis.languages.github = githubLanguages && githubLanguages.map((l) => ({ ...l, color: colorFor(l.language) }));
+
+    const onboarding = await buildOnboardingReport(tempDir, {
+      metadata,
+      allRel: internals.allRel,
+      summary: analysis.summary,
+      languages: analysis.languages.computed,
+      architecture,
+      originality,
+      chunks: rawChunks,
+      llmStatus,
+    });
 
     analysis.testing.frameworks = dependencies.testFrameworks;
     const provenance = forkProvenance(metadata);
+    if (provenance.isFork) {
+      let postFork = rateLimited ? null : await fetchForkContribution(metadata, httpCache);
+      if (!postFork) {
+        postFork = await analyzePostForkLocal(git, {
+          createdAt: provenance.createdAt,
+          sourceOwner: provenance.sourceOwner,
+        });
+      }
+      if (postFork) {
+        const denom = Math.max(1, analysis.summary.sourceCodeLines || analysis.summary.totalCodeLines || 0);
+        postFork.codeSharePercent = denom ? Math.min(100, Math.round((postFork.codeAdditions / denom) * 1000) / 10) : 0;
+        provenance.postFork = postFork;
+      }
+    }
+
+    // If this repo is a fork or GitHub near-match pointed to external source
+    // repo(s) not yet indexed locally, index them so 17-Factor JPlag runs
+    // directly against the actual source project.
+    if (!skipArchive && !rateLimited) {
+      const ownCanonical = (metadata.html_url || `https://github.com/${owner}/${repo}`).toLowerCase();
+      const refCandidates = [
+        provenance.sourceUrl,
+        provenance.parentUrl,
+        ...(archive.nearMatch && archive.nearMatch.candidates ? archive.nearMatch.candidates.slice(0, 2).map((c) => c.url) : []),
+      ].filter((u, idx, arr) => u && u.toLowerCase() !== ownCanonical && arr.indexOf(u) === idx);
+
+      let indexedAny = false;
+      for (const refUrl of refCandidates.slice(0, 2)) {
+        if (!store.hasProfile(refUrl)) {
+          if (await indexExternalReferenceRepo(refUrl, httpCache)) indexedAny = true;
+        }
+      }
+      if (indexedAny && originality.profile) {
+        originality.similarSubmissions = store.findSimilar(
+          originality.fingerprint,
+          metadata.html_url || cloneUrl,
+          originality.profile
+        );
+      }
+    }
+
+    const viva = await buildVivaSheet(git, internals.functionStats, {
+      hasHistory: authorship.available,
+      rootDir: tempDir,
+      repoName: metadata.full_name || `${owner}/${repo}`,
+      description: metadata.description || "",
+      languages: analysis.languages.computed,
+      dependencies,
+      testing: analysis.testing,
+      authorship,
+      provenance,
+      originality,
+      onboarding,
+      architecture,
+      robustness: analysis.robustness,
+      vulnerabilities,
+      chunks: rawChunks,
+      referenceFiles: internals.referenceFiles,
+      llmStatus,
+    });
+    const embeddedChunks = await indexChunkEmbeddings(rawChunks);
     const health = buildHealth(metadata, activity, flags, analysis.testing, authorship);
     const scoring = computeScores(
-      { ...analysis, dependencies, vulnerabilities, health, architecture, originality, authorship, provenance, archive },
+      { ...analysis, flags, dependencies, vulnerabilities, health, architecture, originality, authorship, provenance, archive },
       weights
     );
 
-    const githubLanguages = await languagesPromise;
-    analysis.languages.github = githubLanguages && githubLanguages.map((l) => ({ ...l, color: colorFor(l.language) }));
-    const { fingerprint, boilerplateSetPaths, ...originalityPublic } = originality;
-    if (authorship.available) delete authorship.singleTouchFiles;
+    const { fingerprint, profile, boilerplateSetPaths, ...originalityPublic } = originality;
+    if (authorship.available) {
+      delete authorship.singleTouchFiles;
+      delete authorship.commitHashes;
+      delete authorship.commitSubjects;
+    }
 
     const result = {
       analysisVersion: ANALYSIS_VERSION,
@@ -168,6 +385,8 @@ async function runAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
       provenance,
       archive,
       viva,
+      onboarding,
+      chunksIndexed: embeddedChunks.length,
     };
 
     const id = store.saveAnalysis({
@@ -179,11 +398,25 @@ async function runAnalysis(repoUrl, { weights, skipArchive = false } = {}) {
       result,
     });
 
+    try {
+      store.saveCodeChunks(id, embeddedChunks);
+    } catch (err) {
+      console.error("code chunk save failed", err.message);
+    }
+
     if (fingerprint.exact.length + fingerprint.structural.length) {
       try {
         store.saveFingerprint(result.repo.url, fingerprint);
       } catch (err) {
         console.error("fingerprint save failed", err.message);
+      }
+    }
+
+    if (profile) {
+      try {
+        store.saveProfile(result.repo.url, owner, repo, profile);
+      } catch (err) {
+        console.error("profile save failed", err.message);
       }
     }
 
@@ -270,6 +503,7 @@ async function processBatch(batchId, weights) {
             testRatio: result.testing.testToSourceRatioPercent,
             testCases: result.testing.evidence ? result.testing.evidence.cases : 0,
             isFork: result.provenance.isFork,
+            postForkPercent: result.provenance.postFork && result.provenance.postFork.available ? result.provenance.postFork.codeSharePercent : null,
             archiveMatches: result.archive.available ? result.archive.matched : null,
             topOverlap: result.originality.similarSubmissions.length ? result.originality.similarSubmissions[0] : null,
             categories: result.categories.map((c) => ({ key: c.key, score: c.score })),
@@ -302,7 +536,14 @@ app.get("/api/batches", (req, res) => res.json(store.listBatches()));
 app.get("/api/batches/:id", (req, res) => {
   const batch = store.getBatch(req.params.id);
   if (!batch) return res.status(404).json({ error: "Batch not found." });
-  res.json(batch);
+  const pairs = batch.status === "complete" ? store.compareBatchPairs(req.params.id) : [];
+  res.json({ ...batch, pairs });
+});
+
+app.get("/api/batches/:id/plagiarism-matrix", (req, res) => {
+  const batch = store.getBatch(req.params.id);
+  if (!batch) return res.status(404).json({ error: "Batch not found." });
+  res.json({ batchId: batch.id, pairs: store.compareBatchPairs(req.params.id) });
 });
 
 app.get("/api/batches/:id/export.csv", (req, res) => {
@@ -325,14 +566,200 @@ app.get("/api/history", (req, res) => {
   res.json(store.listAnalyses(limit));
 });
 
+function sanitizeAnalysisPayload(result) {
+  if (!result || !result.onboarding) return result;
+  const nextOnboarding = { ...result.onboarding };
+  let changed = false;
+  if (nextOnboarding.purpose) {
+    const cleaned = cleanProseText(nextOnboarding.purpose, 360);
+    if (cleaned !== nextOnboarding.purpose) {
+      nextOnboarding.purpose = cleaned;
+      changed = true;
+    }
+  }
+  if (Array.isArray(nextOnboarding.keyFlows)) {
+    const cleanedFlows = nextOnboarding.keyFlows.map((f) => cleanProseText(f, 180)).filter(Boolean);
+    if (JSON.stringify(cleanedFlows) !== JSON.stringify(nextOnboarding.keyFlows)) {
+      nextOnboarding.keyFlows = cleanedFlows;
+      changed = true;
+    }
+  }
+  return changed ? { ...result, onboarding: nextOnboarding } : result;
+}
+
 app.get("/api/analyze/:id", (req, res) => {
   const row = store.getAnalysisById(req.params.id);
   if (!row) return res.status(404).json({ error: "Analysis not found." });
-  res.json({ id: row.id, ...row.result });
+  const baseResult = sanitizeAnalysisPayload(row.result);
+  const chunks = store.getCodeChunks(row.id);
+  const upgradedViva = refreshProjectViva(baseResult, chunks, baseResult !== row.result);
+  const payload = upgradedViva ? { ...baseResult, viva: upgradedViva } : baseResult;
+  res.json({ id: row.id, ...payload });
+});
+
+app.get("/api/llm/status", async (req, res) => {
+  res.json(await checkOllamaStatus());
+});
+
+app.get("/api/analyze/:id/chat", async (req, res) => {
+  const row = store.getAnalysisById(req.params.id);
+  if (!row) return res.status(404).json({ error: "Analysis not found." });
+  const chunks = store.getCodeChunks(row.id);
+  const llmStatus = await checkOllamaStatus();
+  const messages = store.getChatMessages(row.id).map((m) => ({
+    ...m,
+    content: repairGarbledUtf16String(m.content),
+  }));
+  res.json({
+    messages,
+    chunksCount: chunks.length,
+    hasEmbeddings: chunks.some((c) => c.embedding && c.embedding.byteLength >= 16),
+    llmStatus,
+  });
+});
+
+app.post("/api/analyze/:id/chat", async (req, res) => {
+  const row = store.getAnalysisById(req.params.id);
+  if (!row) return res.status(404).json({ error: "Analysis not found." });
+  const question = (req.body && req.body.question) || "";
+  try {
+    const chunks = store.getCodeChunks(row.id);
+    const reply = await answerRepoQuestion({ analysisId: row.id, result: row.result, chunks, question });
+    let messageId = null;
+    if (reply.citations && reply.citations.length) {
+      store.saveChatMessage(row.id, "user", String(question).trim());
+      messageId = store.saveChatMessage(row.id, "assistant", reply.answer, reply.citations);
+    }
+    res.json({ ...reply, messageId });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error("chat failed", err);
+    res.status(500).json({ error: err.message || "Chat failed." });
+  }
+});
+
+function initNdjsonStream(res) {
+  const ac = new AbortController();
+  res.on("close", () => {
+    if (!res.writableEnded) ac.abort();
+  });
+
+  res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  if (typeof res.flushHeaders === "function") res.flushHeaders();
+
+  return {
+    ac,
+    writeEvent: (obj) => {
+      if (!res.writableEnded) res.write(`${JSON.stringify(obj)}\n`);
+    },
+  };
+}
+
+app.post("/api/analyze/:id/chat/explain", async (req, res) => {
+  const row = store.getAnalysisById(req.params.id);
+  if (!row) return res.status(404).json({ error: "Analysis not found." });
+  const { question, citations, messageId } = req.body || {};
+  const { ac, writeEvent } = initNdjsonStream(res);
+
+  try {
+    const reply = await streamAiExplanation({
+      result: row.result,
+      question,
+      citations,
+      signal: ac.signal,
+      onMeta: (meta) => writeEvent({ type: "meta", ...meta }),
+      onToken: (text) => writeEvent({ type: "token", text }),
+    });
+    if (messageId && reply.content) {
+      store.updateChatMessageAi(messageId, reply.content, reply.model);
+    }
+    writeEvent({ type: "done", content: reply.content, model: reply.model });
+    res.end();
+  } catch (err) {
+    if (err.name === "AbortError") {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    console.error("chat explain failed", err);
+    writeEvent({ type: "error", error: err.message || "AI explanation failed." });
+    if (!res.writableEnded) res.end();
+  }
+});
+
+app.post("/api/analyze/:id/viva/ai/stream", async (req, res) => {
+  const row = store.getAnalysisById(req.params.id);
+  if (!row) return res.status(404).json({ error: "Analysis not found." });
+  const { refresh = false } = req.body || {};
+  const cacheKey = "v10:ai";
+  const { ac, writeEvent } = initNdjsonStream(res);
+
+  try {
+    if (!refresh) {
+      const cached = store.getVivaFocusCache(row.id, cacheKey);
+      if (cached && Array.isArray(cached.questions) && cached.questions.length) {
+        writeEvent({ type: "meta", focus: "ai", sourceLabel: cached.sourceLabel, cached: true });
+        cached.questions.forEach((question, index) => writeEvent({ type: "question", index, question }));
+        writeEvent({ type: "done", ...cached, cached: true });
+        res.end();
+        return;
+      }
+    }
+
+    const chunks = store.getCodeChunks(row.id);
+    const out = await streamFocusedVivaAi({
+      result: row.result,
+      chunks,
+      signal: ac.signal,
+      onMeta: (meta) => writeEvent({ type: "meta", ...meta }),
+      onQuestion: (question, index) => writeEvent({ type: "question", index, question }),
+    });
+    if (!ac.signal.aborted && out && Array.isArray(out.questions) && out.questions.length) {
+      store.setVivaFocusCache(row.id, cacheKey, out);
+    }
+    writeEvent({ type: "done", ...out, cached: false });
+    res.end();
+  } catch (err) {
+    if (err.name === "AbortError") {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    console.error("viva ai stream failed", err);
+    writeEvent({ type: "error", error: err.message || "Failed to stream viva questions." });
+    if (!res.writableEnded) res.end();
+  }
+});
+
+app.post("/api/analyze/:id/viva/focus", async (req, res) => {
+  const row = store.getAnalysisById(req.params.id);
+  if (!row) return res.status(404).json({ error: "Analysis not found." });
+  const { focus = "default", refresh = false } = req.body || {};
+  const cleanFocus = String(focus).toLowerCase();
+  const cacheKey = `v10:${cleanFocus}`;
+  try {
+    if (cleanFocus !== "default" && !refresh) {
+      const cached = store.getVivaFocusCache(row.id, cacheKey);
+      if (cached) return res.json({ ...cached, cached: true });
+    }
+    const chunks = store.getCodeChunks(row.id);
+    const out = await generateFocusedViva({ result: row.result, chunks, focus: cleanFocus });
+    if (cleanFocus !== "default") {
+      store.setVivaFocusCache(row.id, cacheKey, out);
+    }
+    res.json({ ...out, cached: false });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error("viva focus failed", err);
+    res.status(500).json({ error: err.message || "Failed to generate focused viva questions." });
+  }
 });
 
 app.get("/api/health", (req, res) => res.json({ status: "ok" }));
 
 app.listen(PORT, () => {
   console.log(`GitHub Code Analyzer backend running on http://localhost:${PORT}`);
+  warmRagModels();
+  warmOllamaModel();
 });

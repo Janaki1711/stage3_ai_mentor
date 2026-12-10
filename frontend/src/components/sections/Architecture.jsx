@@ -1,4 +1,120 @@
+import { useState } from "react";
 import { Badge, Card, DataTable, Kpi, ProgressBar, Section, StatLine, fmt, scoreTone } from "../ui";
+
+function ArchitectureDiagram({ visual }) {
+  const [selected, setSelected] = useState(null);
+  if (!visual || !visual.layers || !visual.layers.length) return null;
+
+  const outgoing = new Map();
+  const incoming = new Map();
+  const circularNodes = new Set();
+  for (const e of visual.edges || []) {
+    if (!outgoing.has(e.from)) outgoing.set(e.from, []);
+    if (!incoming.has(e.to)) incoming.set(e.to, []);
+    outgoing.get(e.from).push(e);
+    incoming.get(e.to).push(e);
+    if (e.circular) {
+      circularNodes.add(e.from);
+      circularNodes.add(e.to);
+    }
+  }
+
+  const activeOut = selected ? new Set((outgoing.get(selected) || []).map((e) => e.to)) : null;
+  const activeIn = selected ? new Set((incoming.get(selected) || []).map((e) => e.from)) : null;
+  const selectedNode = selected ? visual.nodes.find((n) => n.id === selected) : null;
+
+  return (
+    <Card
+      title="System architecture diagram"
+      subtitle={`Top ${visual.nodes.length} interconnected source modules grouped by architectural layer. Click any module to trace its dependencies.`}
+      collapsible
+      defaultOpen
+      info={{
+        what: "Visualizes how modules depend on each other across UI, API/Entry, Core Logic, Data/DB, and Shared utilities.",
+        good: "Clean projects flow downward (UI -> API -> Core -> DB). Red outlines indicate circular import loops.",
+      }}
+    >
+      <div className="arch-layers">
+        {visual.layers.map((layer, idx) => (
+          <div key={layer.name} className="arch-layer-row">
+            <div className="arch-layer-title">
+              <span>{layer.name}</span>
+              {idx < visual.layers.length - 1 && <span className="arch-arrow" aria-hidden="true">↓</span>}
+            </div>
+            <div className="arch-nodes">
+              {layer.nodes.map((n) => {
+                const isSelected = selected === n.id;
+                const isTarget = activeOut && activeOut.has(n.id);
+                const isSource = activeIn && activeIn.has(n.id);
+                const isDim = selected && !isSelected && !isTarget && !isSource;
+                const cls = [
+                  "arch-node",
+                  circularNodes.has(n.id) ? "arch-node-cycle" : "",
+                  isSelected ? "arch-node-selected" : "",
+                  isTarget ? "arch-node-out" : "",
+                  isSource ? "arch-node-in" : "",
+                  isDim ? "arch-node-dim" : "",
+                ].filter(Boolean).join(" ");
+                return (
+                  <button
+                    key={n.id}
+                    type="button"
+                    className={cls}
+                    title={`${n.id} (${n.fanIn} incoming, ${n.fanOut} outgoing)`}
+                    onClick={() => setSelected(isSelected ? null : n.id)}
+                  >
+                    <span className="mono arch-node-name">{n.label}</span>
+                    <span className="arch-node-meta">in:{n.fanIn} · out:{n.fanOut}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {selectedNode ? (
+        <div className="arch-inspector">
+          <div>
+            <strong>{selectedNode.id}</strong> <Badge tone="info">{selectedNode.layer}</Badge>
+          </div>
+          <div className="arch-inspector-cols">
+            <div>
+              <span className="kpi-label">Imports ({(outgoing.get(selected) || []).length})</span>
+              <div className="chips" style={{ marginTop: 4 }}>
+                {(outgoing.get(selected) || []).length ? (
+                  outgoing.get(selected).map((e) => (
+                    <span key={e.to} className={`chip mono ${e.circular ? "chip-danger" : ""}`}>
+                      → {e.to}
+                    </span>
+                  ))
+                ) : (
+                  <span className="footnote" style={{ margin: 0 }}>None among diagram modules</span>
+                )}
+              </div>
+            </div>
+            <div>
+              <span className="kpi-label">Used by ({(incoming.get(selected) || []).length})</span>
+              <div className="chips" style={{ marginTop: 4 }}>
+                {(incoming.get(selected) || []).length ? (
+                  incoming.get(selected).map((e) => (
+                    <span key={e.from} className={`chip mono ${e.circular ? "chip-danger" : ""}`}>
+                      ← {e.from}
+                    </span>
+                  ))
+                ) : (
+                  <span className="footnote" style={{ margin: 0 }}>Top-level / entry module</span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <p className="footnote">Blue outline = selected module; green = modules it calls; amber = modules calling it; red = part of an import cycle.</p>
+      )}
+    </Card>
+  );
+}
 
 export default function Architecture({ data }) {
   const arch = data.architecture;
@@ -17,6 +133,8 @@ export default function Architecture({ data }) {
         <Kpi label="Circular imports" value={fmt(graph.circularCount)} tone={graph.circularCount ? "warning" : "success"} />
         <Kpi label="Project checks passed" value={`${completeness.satisfied}/${completeness.applicable}`} tone={scoreTone(completeness.percent)} />
       </div>
+
+      <ArchitectureDiagram visual={graph.visual} />
 
       <div className="grid grid-2">
         <Card title="README quality" action={readme.present ? <Badge tone={scoreTone(readme.score)}>{readme.score}/100</Badge> : <Badge tone="danger">missing</Badge>}>

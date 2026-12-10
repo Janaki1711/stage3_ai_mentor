@@ -1,4 +1,5 @@
 const fs = require("fs");
+const { readTextFileSync } = require("./paths");
 
 // ---------------------------------------------------------------------------
 // Test file classification
@@ -91,7 +92,7 @@ function findUnusedExports(exportsList, sourceFiles, entryFiles) {
   for (const f of sourceFiles) {
     let text;
     try {
-      text = fs.readFileSync(f.abs, "utf8");
+      text = readTextFileSync(f.abs);
     } catch {
       continue;
     }

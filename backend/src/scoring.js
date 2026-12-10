@@ -150,8 +150,22 @@ function computeScores(m, weightOverrides) {
     let score = 100;
     const notes = [];
     if (provenance.isFork) {
-      score -= 55;
-      notes.push(`forked from ${provenance.source || provenance.parent || "another repository"}`);
+      const pf = provenance.postFork;
+      if (pf && pf.available && typeof pf.codeSharePercent === "number") {
+        if (pf.commitsAhead === 0 || pf.codeSharePercent < 5) {
+          score -= 80;
+          notes.push(`forked from ${provenance.source || provenance.parent || "upstream"}; minimal new code (${pf.codeSharePercent}%)`);
+        } else if (pf.codeSharePercent < 25) {
+          score -= 55;
+          notes.push(`forked from ${provenance.source || provenance.parent || "upstream"}; ${pf.codeSharePercent}% new code post-fork`);
+        } else {
+          score -= 25;
+          notes.push(`forked from ${provenance.source || provenance.parent || "upstream"}; ${pf.codeSharePercent}% new code post-fork`);
+        }
+      } else {
+        score -= 55;
+        notes.push(`forked from ${provenance.source || provenance.parent || "another repository"}`);
+      }
     }
     if (provenance.generatedFromTemplate) {
       score -= 20;
@@ -202,9 +216,11 @@ function repoHealthScore(health) {
     possible += pts;
     if (ok) earned += pts;
   };
-  award(health.license.present, 30);
-  award(health.hasCI, 15);
-  award(health.hasReadme, 10);
+  // Coursework repos rarely carry an open-source license, so award bonus
+  // credit when present instead of penalizing every student submission 30%.
+  if (health.license.present) award(true, 15);
+  award(health.hasCI, 20);
+  award(health.hasReadme, 20);
   if (health.daysSincePush !== null) {
     possible += 25;
     if (!health.archived) earned += health.daysSincePush <= 90 ? 25 : health.daysSincePush <= 365 ? 12 : 0;
@@ -222,8 +238,17 @@ function buildRecommendations(m) {
   const rec = (severity, category, title, detail) => out.push({ severity, category, title, detail });
 
   if (provenance && provenance.isFork) {
+    const pf = provenance.postFork;
+    const shareNote =
+      pf && pf.available
+        ? ` After forking, ${pf.commitsAhead} commit(s) and ${pf.codeAdditions.toLocaleString()} code line(s) (~${pf.codeSharePercent}% of current source code) were added.`
+        : "";
     rec("high", "Provenance", "Submission is a GitHub fork",
-      `This repository was forked from ${provenance.source || provenance.parent || "another repository"}, so it started from someone else's project rather than from scratch.`);
+      `This repository was forked from ${provenance.source || provenance.parent || "another repository"}, so it started from someone else's project.${shareNote}`);
+  }
+  if (m.flags && m.flags.gitattributesHidden > 0) {
+    rec("high", "Originality", "Source files hidden via .gitattributes",
+      `${m.flags.gitattributesHidden} programming file(s) were marked as vendored, generated, or non-detectable in .gitattributes. Inspect them manually.`);
   }
   if (archive && archive.nearMatch && archive.nearMatch.candidates && archive.nearMatch.candidates.length) {
     const c = archive.nearMatch.candidates[0];

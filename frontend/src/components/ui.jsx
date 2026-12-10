@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useId, useState } from "react";
+import { createContext, useContext, useId, useState } from "react";
 import { SECTIONS, lookupMetric } from "../glossary";
 
 export const fmt = (n) => (n === null || n === undefined ? "n/a" : Number(n).toLocaleString());
@@ -16,8 +16,9 @@ export function scoreTone(score) {
 export function Info({ what, good, label }) {
   const id = useId();
   if (!what) return null;
+  const stop = (e) => e.stopPropagation();
   return (
-    <span className="info" tabIndex={0} aria-describedby={id} aria-label={label ? `About ${label}` : "More information"}>
+    <span className="info" tabIndex={0} aria-describedby={id} aria-label={label ? `About ${label}` : "More information"} onClick={stop} onKeyDown={stop}>
       <span className="info-icon" aria-hidden="true">i</span>
       <span className="info-pop" role="tooltip" id={id}>
         <span className="info-what">{what}</span>
@@ -38,10 +39,14 @@ export function CollapseProvider({ version, openAll, children }) {
 
 function useCollapseState(defaultOpen) {
   const { version, openAll } = useContext(CollapseContext);
-  const [open, setOpen] = useState(defaultOpen);
-  useEffect(() => {
-    if (version > 0) setOpen(openAll);
-  }, [version, openAll]);
+  const [state, setState] = useState({ open: defaultOpen, version });
+  const open = state.version === version ? state.open : version > 0 ? openAll : defaultOpen;
+  const setOpen = (updater) =>
+    setState((cur) => {
+      const base = cur.version === version ? cur.open : version > 0 ? openAll : defaultOpen;
+      const next = typeof updater === "function" ? updater(base) : updater;
+      return { open: next, version };
+    });
   return [open, setOpen];
 }
 
@@ -151,11 +156,7 @@ export function StatLine({ label, value }) {
 // Tables show the first rows and let the reader expand the rest, so a long
 // list never pushes the rest of the report out of view.
 export function DataTable({ columns, rows, empty = "Nothing to show.", limit = 5 }) {
-  const [expanded, setExpanded] = useState(false);
-  const { version, openAll } = useContext(CollapseContext);
-  useEffect(() => {
-    if (version > 0) setExpanded(openAll);
-  }, [version, openAll]);
+  const [expanded, setExpanded] = useCollapseState(false);
 
   if (!rows || rows.length === 0) return <div className="table-empty">{empty}</div>;
   const limited = limit && rows.length > limit && !expanded;

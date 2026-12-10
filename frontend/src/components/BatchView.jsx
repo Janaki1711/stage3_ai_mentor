@@ -153,7 +153,10 @@ export default function BatchView({ weights, rubricId, onOpenAnalysis }) {
                     if (i.status === "failed") return <span className="footnote">{i.error}</span>;
                     if (!i.summary) return "—";
                     const flags = [];
-                    if (i.summary.isFork) flags.push(<Badge key="f" tone="danger">fork</Badge>);
+                    if (i.summary.isFork) {
+                      const pct = i.summary.postForkPercent;
+                      flags.push(<Badge key="f" tone="danger">{pct !== null && pct !== undefined ? `fork (+${pct}%)` : "fork"}</Badge>);
+                    }
                     if (i.summary.archiveMatches > 0) flags.push(<Badge key="a" tone="warning">archive x{i.summary.archiveMatches}</Badge>);
                     if (i.summary.topOverlap) flags.push(<Badge key="o" tone="warning">overlap {i.summary.topOverlap.peakPercent}%</Badge>);
                     if (i.summary.deletionPercent === 0) flags.push(<Badge key="c" tone="warning">no deletions</Badge>);
@@ -170,6 +173,21 @@ export default function BatchView({ weights, rubricId, onOpenAnalysis }) {
               empty="No submissions in this batch."
             />
           </Card>
+
+          {batch.pairs && batch.pairs.length > 0 && (
+            <Card title="Cross-submission plagiarism matrix (17-Factor + JPlag)" subtitle="Pairs with significant structural, AST, or algorithmic overlap within this batch.">
+              <DataTable
+                columns={[
+                  { key: "left", label: "Submission A", render: (p) => p.left.student || p.left.repoUrl.replace("https://github.com/", "") },
+                  { key: "right", label: "Submission B", render: (p) => p.right.student || p.right.repoUrl.replace("https://github.com/", "") },
+                  { key: "overallPlagiarismScore", label: "17-Factor", num: true, render: (p) => <Badge tone={p.overallPlagiarismScore >= 40 ? "danger" : "warning"}>{p.overallPlagiarismScore}%</Badge> },
+                  { key: "jplagScore", label: "JPlag AST", num: true, render: (p) => `${p.jplagScore}%` },
+                  { key: "jplagMatchedTiles", label: "Matched tiles", num: true, render: (p) => fmt(p.jplagMatchedTiles) },
+                ]}
+                rows={batch.pairs}
+              />
+            </Card>
+          )}
         </>
       )}
 
